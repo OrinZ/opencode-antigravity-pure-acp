@@ -1,0 +1,201 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import {
+  asNumber,
+  buildAgySpawnEnv,
+  buildModelCatalog,
+  fallbackCatalog,
+  isAbortError,
+  resolveAgyBinary,
+} from "../src/acp-client.ts"
+
+describe("buildAgySpawnEnv", () => {
+  it("strips API key env vars case-insensitively without mutating input", () => {
+    const input: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      GEMINI_API_KEY: "secret-1",
+      google_api_key: "secret-2",
+      Google_Application_Credentials: "/tmp/creds.json",
+      AGY_BIN: "/custom/agy",
+    }
+
+    const sanitized = buildAgySpawnEnv(input)
+
+    assert.equal(sanitized.GEMINI_API_KEY, undefined)
+    assert.equal(sanitized.google_api_key, undefined)
+    assert.equal(sanitized.Google_Application_Credentials, undefined)
+    assert.equal("GEMINI_API_KEY" in sanitized, false)
+    assert.equal(sanitized.PATH, "/usr/bin")
+    assert.equal(sanitized.AGY_BIN, "/custom/agy")
+    // Verify original input object was not mutated.
+    assert.equal(input.GEMINI_API_KEY, "secret-1")
+  })
+})
+
+describe("resolveAgyBinary", () => {
+  it("honors trimmed AGY_BIN override", () => {
+    const resolved = resolveAgyBinary({
+      AGY_BIN: "  /custom/path/to/agy  ",
+      PATH: "",
+    })
+    assert.equal(resolved, "/custom/path/to/agy")
+  })
+
+  it("finds agy binary on PATH", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-test-"))
+    try {
+      const binName = process.platform === "win32" ? "agy.exe" : "agy"
+      const binPath = path.join(tmpDir, binName)
+      fs.writeFileSync(binPath, "stub")
+
+      const resolved = resolveAgyBinary({
+        PATH: tmpDir,
+        HOME: path.join(tmpDir, "missing-home"),
+        USERPROFILE: path.join(tmpDir, "missing-profile"),
+        LOCALAPPDATA: path.join(tmpDir, "missing-local"),
+      })
+      assert.equal(resolved, binPath)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("falls back to platform binary name when PATH and fallback dirs lack it", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-missing-test-"))
+    try {
+      const resolved = resolveAgyBinary({
+        PATH: path.join(tmpDir, "no-such-bin"),
+        HOME: path.join(tmpDir, "no-home"),
+        USERPROFILE: path.join(tmpDir, "no-home"),
+        LOCALAPPDATA: path.join(tmpDir, "no-local"),
+      })
+      const expected = process.platform === "win32" ? "agy.exe" : "agy"
+      assert.equal(resolved, expected)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("buildModelCatalog", () => {
+  it("groups and sorts variants from configOptions and availableModels", () => {
+    const catalog = buildModelCatalog({
+      configOptions: [
+        {
+          id: "model",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+          ],
+        },
+      ],
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+          { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+        ],
+      },
+    })
+
+    assert.equal(catalog.length, 2)
+    assert.deepEqual(catalog[0], {
+      id: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      family: "gemini-4-neon",
+      defaultAcpModelId: "gemini-4-neon-high",
+      variants: [
+        { id: "low", acpModelId: "gemini-4-neon-low" },
+        { id: "high", acpModelId: "gemini-4-neon-high" },
+        { id: "xhigh", acpModelId: "gemini-4-neon-xhigh" },
+      ],
+    })
+    assert.deepEqual(catalog[1], {
+      id: "claude-sonnet-5-5",
+      name: "Claude Sonnet 5.5",
+      family: "claude-sonnet-5-5",
+      defaultAcpModelId: "claude-sonnet-5-5-medium",
+      variants: [
+        { id: "low", acpModelId: "claude-sonnet-5-5-low" },
+        { id: "medium", acpModelId: "claude-sonnet-5-5-medium" },
+      ],
+    })
+  })
+
+  it("derives base IDs from availableModels when configOptions are omitted", () => {
+    const catalog = buildModelCatalog({
+      models: {
+        availableModels: [
+          { modelId: "model-alpha-max", name: "Model Alpha" },
+          { modelId: "model-alpha-low", name: "Model Alpha" },
+          { modelId: "model-beta", name: "Model Beta" },
+        ],
+      },
+    })
+
+    assert.equal(catalog.length, 2)
+    assert.equal(catalog[0]?.id, "model-alpha")
+    assert.deepEqual(catalog[0]?.variants, [
+      { id: "low", acpModelId: "model-alpha-low" },
+      { id: "max", acpModelId: "model-alpha-max" },
+    ])
+    assert.equal(catalog[0]?.defaultAcpModelId, "model-alpha-low")
+    assert.deepEqual(catalog[1], {
+      id: "model-beta",
+      name: "Model Beta",
+      family: "model-beta",
+      defaultAcpModelId: "model-beta",
+      variants: [{ id: "default", acpModelId: "model-beta" }],
+    })
+  })
+
+  it("provides default variant when configOption has no matching availableModels", () => {
+    const catalog = buildModelCatalog({
+      configOptions: [{ id: "model", options: [{ value: "orphan-model", name: "Orphan" }] }],
+      models: { availableModels: [] },
+    })
+
+    assert.deepEqual(catalog, [
+      {
+        id: "orphan-model",
+        name: "Orphan",
+        family: "orphan-model",
+        defaultAcpModelId: "orphan-model",
+        variants: [{ id: "default", acpModelId: "orphan-model" }],
+      },
+    ])
+  })
+})
+
+describe("fallbackCatalog", () => {
+  it("returns non-empty catalog with valid defaults", () => {
+    const catalog = fallbackCatalog()
+    assert.ok(catalog.length > 0)
+    for (const model of catalog) {
+      assert.ok(model.id.length > 0)
+      assert.ok(model.variants.some((v) => v.acpModelId === model.defaultAcpModelId))
+    }
+  })
+})
+
+describe("isAbortError and asNumber", () => {
+  it("detects AbortError instances and aborted messages", () => {
+    const namedErr = Object.assign(new Error("stopped"), { name: "AbortError" })
+    assert.equal(isAbortError(namedErr), true)
+    assert.equal(isAbortError(new Error("Request aborted by user")), true)
+    assert.equal(isAbortError(new Error("network failure")), false)
+  })
+
+  it("returns finite numbers only", () => {
+    assert.equal(asNumber(0), 0)
+    assert.equal(asNumber(42.5), 42.5)
+    assert.equal(asNumber(Number.NaN), undefined)
+    assert.equal(asNumber(Number.POSITIVE_INFINITY), undefined)
+    assert.equal(asNumber("42"), undefined)
+  })
+})

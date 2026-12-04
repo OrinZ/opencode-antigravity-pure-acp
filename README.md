@@ -1,0 +1,109 @@
+# opencode-antigravity-pure-acp
+
+A minimal, zero-dependency **Pure ACP** provider plugin for **OpenCode V2** (works in OpenCode CLI/TUI, OpenCode Desktop, and OpenChamber) that exposes your locally installed Google Antigravity CLI (`agy acp`) models without outer-harness prompt or tool injection.
+
+## Design & Compliance Boundary
+
+This plugin is built as a thin UI passthrough over Google's unmodified local `agy` binary via the official Agent Client Protocol (ACP) over stdio JSON-RPC:
+
+- **Unmodified binary, official protocol:** Spawns stock `agy acp --stdio --process-per-session` and authenticates via official ACP `authenticate` (`oauth-personal`), scrubbing colliding API-key environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`) on spawn.
+- **Pure ACP (`mcpServers: []`):** Always passes `mcpServers: []`. No loopback MCP tool relay (`mcp_oc_*`), no `--ide-mcp-port`. Antigravity runs its own native agent loop, system prompt, workspace rules, MCP servers, and built-in tools.
+- **Zero outer-harness injection:** Uses OpenCode's provider-scoped `session.hook("context", ..., { providerID: "antigravity-acp" })` to clear OpenCode's `input.system` and `input.tools`. Non-Antigravity sessions never run any hook from this plugin.
+- **Permission gating (`mode: "default"`):** Never forces auto-approval mode. Every `session/request_permission` request from `agy acp` is routed through OpenCode's `ctx.permission.assert({ action: "antigravity.<kind>", ... })` card UI.
+- **Fail-fast quota cooldown:** Quota/permission failures halt the turn immediately and set a persisted 60-second cooldown with zero automatic retries.
+
+> **ToS Note:** Using consumer OAuth sessions through third-party UIs carries nonzero automated-detection risk depending on platform Terms of Service enforcement. This plugin never extracts OAuth tokens or spoofs private endpoints, and strictly delegates execution to unmodified `agy acp`.
+
+## How This Differs From `system1970/opencode-antigravity-acp`
+
+[`system1970/opencode-antigravity-acp`](https://github.com/system1970/opencode-antigravity-acp) is an existing community plugin in this space. **`opencode-antigravity-pure-acp` is a clean-room alternative, not a fork**, focused on strict isolation and minimal surface area:
+
+| Aspect | `opencode-antigravity-pure-acp` | `system1970/opencode-antigravity-acp` |
+| --- | --- | --- |
+| **Agent loop / Tools** | Pure ACP (`mcpServers: []`, Antigravity native tools only) | Includes OpenCode MCP tool relay & Code Mode integration |
+| **SDK / Dependencies** | `@opencode/plugin` Promise API, **0 runtime dependencies** | `@opencode/plugin/effect` + external `effect` dependency |
+| **Hook Isolation** | Strictly provider-scoped (`{ providerID: "antigravity-acp" }`) | Uses global context hooks across sessions |
+| **Default Permissions** | `mode: "default"` (OpenCode permission card per tool call) | Defaults to `mode: "auto"` |
+| **Desktop GUI Extras** | None (server-only plugin) | Includes Desktop GUI popover |
+| **Windows CLI Lookup** | Probes `%LOCALAPPDATA%\agy\bin` and `%LOCALAPPDATA%\Programs\Antigravity\bin` | Probes `%LOCALAPPDATA%\Programs\Antigravity\bin` |
+
+> **Do not load both plugins at once:** Both register the `antigravity-acp` provider ID. Remove or disable one before enabling the other in `opencode.jsonc`.
+
+## Prerequisites
+
+1. **Google Antigravity CLI (`agy`)** installed and signed in:
+   ```sh
+   agy --version
+   agy acp --login
+   ```
+2. **OpenCode V2** (or **OpenChamber** bundling OpenCode V2 server with native TypeScript execution).
+3. **Node.js >= 22.6.0** (only needed if running the test, typecheck, or deploy scripts directly).
+
+## Installation (Local Clone)
+
+OpenCode V2 loads directory plugins natively from `.ts` exports with no build step:
+
+1. Clone this repository to a workspace directory (outside `~/.config/opencode/plugins/` so it isn't scanned twice):
+   ```sh
+   git clone https://github.com/<your-username>/opencode-antigravity-pure-acp.git
+   ```
+2. Add the cloned directory path to `"plugins"` in `~/.config/opencode/opencode.jsonc` (legacy `"plugin"` also works):
+   ```jsonc
+   {
+     "$schema": "https://opencode.ai/config.json",
+     "plugins": [
+       "/absolute/path/to/opencode-antigravity-pure-acp"
+     ]
+   }
+   ```
+   On Windows, use forward slashes in JSON paths (for example, `"C:/Users/<you>/Repos/opencode-antigravity-pure-acp"` or your deployed `local-plugins/antigravity-acp` path).
+3. Select **Antigravity (ACP)** from OpenCode's model picker. Models and thinking-level variants are discovered live from `agy acp` and cached for 6 hours.
+
+Optional environment variable:
+- `AGY_BIN`: explicit path to the `agy` / `agy.exe` executable if it isn't on `PATH` or in the standard install directories.
+
+## Local Development Workflow
+
+If you develop this plugin while using Antigravity inside OpenCode/OpenChamber, keep your live plugin in a separate directory (for example `~/.config/opencode/local-plugins/antigravity-acp`) and deploy intentionally:
+
+```sh
+# Run zero-dependency unit tests
+npm test
+
+# Typecheck (requires devDependencies installed via npm install)
+npm install
+npm run typecheck
+
+# Preview local plugin deployment without writing files
+node scripts/deploy-local.mjs --dry-run
+
+# Sync src/*.ts and package.json to ~/.config/opencode/local-plugins/antigravity-acp
+# (Wait until an Antigravity turn finishes before running — OpenCode reloads within ~100ms.)
+npm run deploy:local
+```
+
+> **Hot-reload warning:** OpenCode watches `package.json` and imported `.ts` files in the active plugin directory and reloads within ~100ms, calling `disposeAll()` and terminating active `agy` subprocesses. Run `npm run deploy:local` only when no Antigravity turn is actively streaming.
+
+## Known Limitations & Roadmap
+
+Current audited backlog items tracked for incremental improvement:
+
+- **Deny-with-feedback:** Plain Deny stops the turn cleanly, while OpenCode's Deny-with-feedback (`Permission.CorrectedError`) does not yet loop user feedback back into the same `acpSessionId`.
+- **Always Allow persistence:** `ctx.permission.assert` does not yet pass `save` patterns, so "Always Allow" behaves like "Allow Once".
+- **Plan agent restrictions:** OpenCode's `plan` agent does not yet restrict mutating `antigravity.*` tool actions.
+- **Interactive questions / elicitation:** `agy` interactive question prompts are not yet bridged to OpenCode forms.
+- **Quota circuit-breaker false positives:** Normal assistant prose that quotes upstream quota/HTTP error strings can trip the regex circuit breaker.
+- **Minimal inline diff rendering:** Tool diffs currently surface concise status lines rather than rich structured OpenCode diff metadata.
+- **Context meter & dynamic model limits:** Context limits are currently hardcoded to `1_048_576` tokens instead of reading per-model limits.
+- **Idle worker reaper:** Long-idle `agy` session processes remain warm until session deletion or plugin unload.
+- **PDF & `media` ref attachments:** Inline images work; `media` reference attachments and non-image files fall back to attachment labels.
+- **`/compact` & cross-model threads:** Conversation state lives inside `agy`'s own session (`acpSessionId`); keep Antigravity conversations in dedicated threads rather than mixing models mid-thread or relying on OpenCode's `/compact`.
+
+## Uninstall / Rollback
+
+1. Remove the plugin path entry from `~/.config/opencode/opencode.jsonc`.
+2. Delete the local plugin copy directory (if using `~/.config/opencode/local-plugins/antigravity-acp`).
+
+## License
+
+[MIT](./LICENSE)

@@ -1,0 +1,36 @@
+{
+  "name": "opencode-antigravity-pure-acp",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Minimal Pure ACP provider plugin for OpenCode exposing unmodified Google Antigravity (agy acp) models with zero outer-harness injection",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "antigravity",
+    "agy",
+    "acp",
+    "agent-client-protocol"
+  ],
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc --noEmit",
+    "deploy:local": "node scripts/deploy-local.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}
