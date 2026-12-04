@@ -29,6 +29,7 @@
   },
   "files": [
     "src",
+    "assets",
     "LICENSE",
     "README.md",
     "SECURITY.md"

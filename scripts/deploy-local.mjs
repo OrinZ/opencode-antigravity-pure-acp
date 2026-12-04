@@ -54,12 +54,19 @@ if (tsFiles.length === 0) {
   process.exit(1)
 }
 
+const assetFiles = ["antigravity.svg"].map((file) => ({
+  from: path.join(root, "assets", file),
+  to: path.join(dest, "assets", file),
+  label: path.join("assets", file),
+}))
+
 const copies = [
   ...tsFiles.map((file) => ({
     from: path.join(srcDir, file),
     to: path.join(destSrcDir, file),
     label: path.join("src", file),
   })),
+  ...assetFiles,
   // Copy package.json last so OpenCode's 100ms reload sees updated src/*.ts first.
   {
     from: path.join(root, "package.json"),

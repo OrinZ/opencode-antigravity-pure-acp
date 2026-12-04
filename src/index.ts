@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import {
   ACP_PROVIDER_ID,
@@ -6,6 +7,7 @@ import {
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
 import { Bridge } from "./bridge.ts"
+import { installOpenChamberProviderLogo } from "./openchamber-icon.ts"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: string): any[] {
   return models.map((m) => ({
@@ -73,6 +75,13 @@ export default Plugin.define({
         models: buildModelEntries(bridge.catalog, generation),
       })
     })
+
+    // OpenChamber hosts this OpenCode server and exposes a local logo API, so the
+    // picker gets the official mark without a manual upload. Best-effort and silent.
+    void installOpenChamberProviderLogo(
+      ACP_PROVIDER_ID,
+      fileURLToPath(new URL("../assets/antigravity.svg", import.meta.url)),
+    )
 
     await ctx.agent.transform((editor: any) => {
       for (const agent of editor.list()) {

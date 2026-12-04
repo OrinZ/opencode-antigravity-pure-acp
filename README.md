@@ -62,6 +62,12 @@ OpenCode V2 loads directory plugins natively from `.ts` exports with no build st
 Optional environment variable:
 - `AGY_BIN`: explicit path to the `agy` / `agy.exe` executable if it isn't on `PATH` or in the standard install directories.
 
+## Provider Icon
+
+OpenChamber shows the official Antigravity icon automatically. To disable, set `ANTIGRAVITY_ACP_OPENCHAMBER_ICON=0`. If OpenChamber was closed when the plugin first loaded, upload [`assets/antigravity.svg`](./assets/antigravity.svg) once under **Settings → Providers → Antigravity (ACP) → Logo**.
+
+OpenCode Desktop shows its generic provider icon for this provider instead, due to limitations there with setting custom logos.
+
 ## Local Development Workflow
 
 If you develop this plugin while using Antigravity inside OpenCode/OpenChamber, keep your live plugin in a separate directory (for example `~/.config/opencode/local-plugins/antigravity-acp`) and deploy intentionally:
