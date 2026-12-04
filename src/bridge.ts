@@ -9,7 +9,7 @@ import {
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
 
-const CATALOG_KEY = "antigravity-acp:model-catalog:v1"
+const CATALOG_KEY = "antigravity-acp:model-catalog:v2"
 const COOLDOWN_KEY = "antigravity-acp:cooldown"
 const SESSION_PREFIX = "antigravity-acp:session:"
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
@@ -20,6 +20,7 @@ type SessionState = {
   cwd: string
   proc?: AcpProcess
   acpSessionId?: string
+  activeModelId?: string
   lastModelId?: string
   lastVariant?: string
   lastContextUsed?: number
@@ -31,6 +32,7 @@ type TurnState = {
   seq: number
   openTextId?: string
   openReasoningId?: string
+  contextUsed?: number
   activeTools: Map<string, { name: string; lastOutput?: string }>
   permissionCancels: Set<() => void>
   finished: boolean
@@ -68,16 +70,53 @@ function asNumber(value: unknown): number | undefined {
 
 export function buildUsage(raw: any, contextUsed?: number): any {
   const num = asNumber
-  const input = num(raw?.inputTokens) ?? num(raw?.input_tokens)
+  const rawInput = num(raw?.inputTokens) ?? num(raw?.input_tokens)
   const output = num(raw?.outputTokens) ?? num(raw?.output_tokens)
-  const total = num(raw?.totalTokens) ?? num(raw?.total_tokens)
-  const cacheRead = num(raw?.cachedReadTokens) ?? num(raw?.cached_read_tokens)
-  const cacheWrite = num(raw?.cachedWriteTokens) ?? num(raw?.cached_write_tokens)
+  const rawTotal = num(raw?.totalTokens) ?? num(raw?.total_tokens)
+  const rawCacheRead = num(raw?.cachedReadTokens) ?? num(raw?.cached_read_tokens)
+  const rawCacheWrite = num(raw?.cachedWriteTokens) ?? num(raw?.cached_write_tokens)
   const reasoning = num(raw?.thoughtTokens) ?? num(raw?.thought_tokens)
-  const derivedInput = total !== undefined && output !== undefined ? Math.max(0, total - output) : undefined
-  const inputTotal = input ?? derivedInput ?? (contextUsed && contextUsed > 0 ? contextUsed : undefined)
-  const cr = cacheRead !== undefined ? Math.min(cacheRead, inputTotal ?? cacheRead) : undefined
-  const cw = cacheWrite !== undefined ? Math.min(cacheWrite, Math.max(0, (inputTotal ?? cacheWrite) - (cr ?? 0))) : undefined
+  const cacheSum = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
+  const derivedInput = rawTotal !== undefined && output !== undefined ? Math.max(0, rawTotal - output) : undefined
+
+  let rawInputTotal: number | undefined
+  if (rawInput !== undefined) {
+    if (cacheSum > 0 && derivedInput !== undefined) {
+      const exclusiveErr = Math.abs(rawInput + cacheSum - derivedInput)
+      const inclusiveErr = Math.abs(rawInput - derivedInput)
+      rawInputTotal = exclusiveErr < inclusiveErr ? rawInput + cacheSum : rawInput
+    } else {
+      rawInputTotal = rawInput
+    }
+  } else {
+    rawInputTotal = derivedInput
+  }
+
+  const validContextUsed =
+    contextUsed !== undefined && Number.isFinite(contextUsed) && contextUsed > 0 ? contextUsed : undefined
+  const effectiveOutput = Math.max(output ?? 0, reasoning ?? 0)
+  const inputTotal = validContextUsed !== undefined ? Math.max(0, validContextUsed - effectiveOutput) : rawInputTotal
+
+  let cr: number | undefined
+  let cw: number | undefined
+  if (
+    validContextUsed !== undefined &&
+    inputTotal !== undefined &&
+    rawInputTotal !== undefined &&
+    rawInputTotal > 0 &&
+    inputTotal < rawInputTotal
+  ) {
+    const scale = inputTotal / rawInputTotal
+    cr = rawCacheRead !== undefined ? Math.min(inputTotal, Math.round(rawCacheRead * scale)) : undefined
+    cw =
+      rawCacheWrite !== undefined
+        ? Math.min(Math.max(0, inputTotal - (cr ?? 0)), Math.round(rawCacheWrite * scale))
+        : undefined
+  } else {
+    cr = rawCacheRead !== undefined ? Math.min(rawCacheRead, inputTotal ?? rawCacheRead) : undefined
+    cw = rawCacheWrite !== undefined ? Math.min(rawCacheWrite, Math.max(0, (inputTotal ?? rawCacheWrite) - (cr ?? 0))) : undefined
+  }
+
   const noCache = inputTotal !== undefined ? Math.max(0, inputTotal - (cr ?? 0) - (cw ?? 0)) : undefined
   const text = output !== undefined ? Math.max(0, output - (reasoning ?? 0)) : undefined
   return {
@@ -217,6 +256,10 @@ export class Bridge {
       const cached = await this.ctx.storage.get(CATALOG_KEY)
       if (cached && Array.isArray(cached.models) && cached.models.length > 0) {
         this.catalog = cached.models
+        const hasAllLimits = cached.models.every(
+          (m: any) => typeof m?.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0,
+        )
+        if (!hasAllLimits) return true
         return typeof cached.updatedAt === "number" && Date.now() - cached.updatedAt > CATALOG_TTL_MS
       }
     } catch {}
@@ -230,10 +273,22 @@ export class Bridge {
       if (discovered.length === 0) return
       this.catalog = discovered
       try {
-        await this.ctx.storage.set(CATALOG_KEY, { version: 1, updatedAt: Date.now(), models: discovered })
+        await this.ctx.storage.set(CATALOG_KEY, { version: 2, updatedAt: Date.now(), models: discovered })
       } catch {}
       this.onCatalogChanged()
     } catch {}
+  }
+
+  recordModelContextLimit(modelID: string | undefined, size: number): boolean {
+    if (!modelID || !Number.isFinite(size) || size <= 0) return false
+    const entry = this.catalog.find((m) => m.id === modelID)
+    if (!entry || entry.contextLimit === size) return false
+    entry.contextLimit = size
+    void Promise.resolve(
+      this.ctx?.storage?.set?.(CATALOG_KEY, { version: 2, updatedAt: Date.now(), models: this.catalog }),
+    ).catch(() => undefined)
+    this.onCatalogChanged()
+    return true
   }
 
   getOrCreate(sessionID: string): SessionState {
@@ -344,7 +399,10 @@ export class Bridge {
     const kind = String(update.sessionUpdate ?? update.session_update ?? "")
 
     if (kind === "usage_update") {
-      if (asNumber(update.used) !== undefined) s.lastContextUsed = update.used
+      const used = asNumber(update.used)
+      if (used !== undefined && used > 0) turn.contextUsed = used
+      const size = asNumber(update.size)
+      if (size !== undefined && size > 0) this.recordModelContextLimit(s.activeModelId, size)
       return
     }
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
@@ -608,10 +666,17 @@ export class Bridge {
       this.emit(turn, { type: "text-delta", id, delta: notice })
       this.emit(turn, { type: "text-end", id, ...acpMeta() })
     }
+    const hasRawUsage = result?.usage !== undefined && result?.usage !== null
+    const turnContextUsed = hasRawUsage
+      ? turn.contextUsed
+      : turn.contextUsed !== undefined && turn.contextUsed !== s.lastContextUsed
+        ? turn.contextUsed
+        : undefined
+    if (turnContextUsed !== undefined) s.lastContextUsed = turnContextUsed
     this.emit(turn, {
       type: "finish",
       finishReason: finishReasonFor(result?.stopReason),
-      usage: buildUsage(result?.usage, s.lastContextUsed),
+      usage: buildUsage(result?.usage, turnContextUsed),
       ...acpMeta(),
     })
     turn.finished = true
@@ -667,6 +732,7 @@ export class Bridge {
     const variant = readHeader(headers, "x-opencode-variant")
     const agent = readHeader(headers, "x-opencode-agent") ?? "build"
     const s = this.getOrCreate(sessionID)
+    s.activeModelId = modelID
 
     if (this.disposed) {
       return this.emitImmediate(sessionID, "Antigravity ACP plugin was reloaded. Send a new message to continue.", "plugin_reloaded")

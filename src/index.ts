@@ -1,5 +1,10 @@
 import { Plugin } from "@opencode/plugin"
-import { ACP_PROVIDER_ID, type AcpDiscoveredModel } from "./acp-client.ts"
+import {
+  ACP_PROVIDER_ID,
+  DEFAULT_CONTEXT_LIMIT,
+  DEFAULT_OUTPUT_LIMIT,
+  type AcpDiscoveredModel,
+} from "./acp-client.ts"
 import { Bridge } from "./bridge.ts"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: string): any[] {
@@ -22,7 +27,10 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: st
     cost: [],
     status: "active",
     enabled: true,
-    limit: { context: 1_048_576, output: 65_536 },
+    limit: {
+      context: m.contextLimit ?? DEFAULT_CONTEXT_LIMIT,
+      output: DEFAULT_OUTPUT_LIMIT,
+    },
   }))
 }
 

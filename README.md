@@ -94,7 +94,6 @@ Current audited backlog items tracked for incremental improvement:
 - **Interactive questions / elicitation:** `agy` interactive question prompts are not yet bridged to OpenCode forms.
 - **Quota circuit-breaker false positives:** Normal assistant prose that quotes upstream quota/HTTP error strings can trip the regex circuit breaker.
 - **Minimal inline diff rendering:** Tool diffs currently surface concise status lines rather than rich structured OpenCode diff metadata.
-- **Context meter & dynamic model limits:** Context limits are currently hardcoded to `1_048_576` tokens instead of reading per-model limits.
 - **Idle worker reaper:** Long-idle `agy` session processes remain warm until session deletion or plugin unload.
 - **PDF & `media` ref attachments:** Inline images work; `media` reference attachments and non-image files fall back to attachment labels.
 - **`/compact` & cross-model threads:** Conversation state lives inside `agy`'s own session (`acpSessionId`); keep Antigravity conversations in dedicated threads rather than mixing models mid-thread or relying on OpenCode's `/compact`.

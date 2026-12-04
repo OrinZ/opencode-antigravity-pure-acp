@@ -4,12 +4,15 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  DEFAULT_CONTEXT_LIMIT,
   asNumber,
   buildAgySpawnEnv,
   buildModelCatalog,
   fallbackCatalog,
   isAbortError,
+  probeCatalogContextLimits,
   resolveAgyBinary,
+  type ProbeableAcpProcess,
 } from "../src/acp-client.ts"
 
 describe("buildAgySpawnEnv", () => {
@@ -170,16 +173,147 @@ describe("buildModelCatalog", () => {
       },
     ])
   })
+
+  it("keeps prefix-overlapping base IDs separate without stealing variants", () => {
+    const catalog = buildModelCatalog({
+      configOptions: [
+        {
+          id: "model",
+          options: [
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+            { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+          ],
+        },
+      ],
+      models: {
+        availableModels: [
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+          { modelId: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+        ],
+      },
+    })
+
+    assert.deepEqual(catalog, [
+      {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        family: "gemini-pro-orchestrator-neon",
+        defaultAcpModelId: "gemini-pro-orchestrator-neon",
+        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator-neon" }],
+      },
+      {
+        id: "gemini-pro-orchestrator",
+        name: "Orchestrator (Carbon)",
+        family: "gemini-pro-orchestrator",
+        defaultAcpModelId: "gemini-pro-orchestrator",
+        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator" }],
+      },
+      {
+        id: "gemini-pro-orchestrator-argon",
+        name: "Orchestrator (Argon)",
+        family: "gemini-pro-orchestrator-argon",
+        defaultAcpModelId: "gemini-pro-orchestrator-argon",
+        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator-argon" }],
+      },
+    ])
+  })
 })
 
 describe("fallbackCatalog", () => {
-  it("returns non-empty catalog with valid defaults", () => {
+  it("returns non-empty catalog with valid defaults and family context limits", () => {
     const catalog = fallbackCatalog()
     assert.ok(catalog.length > 0)
     for (const model of catalog) {
       assert.ok(model.id.length > 0)
       assert.ok(model.variants.some((v) => v.acpModelId === model.defaultAcpModelId))
+      const expected = model.id.startsWith("claude-") ? 1_000_000 : DEFAULT_CONTEXT_LIMIT
+      assert.equal(model.contextLimit, expected)
     }
+  })
+})
+
+describe("probeCatalogContextLimits", () => {
+  it("captures initial and per-model usage_update.size across same-size and rejecting models", async () => {
+    const catalog = [
+      {
+        id: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        family: "gemini-4-neon",
+        defaultAcpModelId: "gemini-4-neon-high",
+        variants: [{ id: "high", acpModelId: "gemini-4-neon-high" }],
+      },
+      {
+        id: "claude-sonnet-5-5",
+        name: "Claude Sonnet 5.5",
+        family: "claude-sonnet-5-5",
+        defaultAcpModelId: "claude-sonnet-5-5-high",
+        variants: [{ id: "high", acpModelId: "claude-sonnet-5-5-high" }],
+      },
+      {
+        id: "broken-model",
+        name: "Broken",
+        family: "broken-model",
+        defaultAcpModelId: "broken-model-high",
+        variants: [{ id: "high", acpModelId: "broken-model-high" }],
+      },
+      {
+        id: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        family: "claude-opus-5-5",
+        defaultAcpModelId: "claude-opus-5-5-high",
+        variants: [{ id: "high", acpModelId: "claude-opus-5-5-high" }],
+      },
+      {
+        id: "gemini-4-carbon",
+        name: "Gemini 4 Carbon",
+        family: "gemini-4-carbon",
+        defaultAcpModelId: "gemini-4-carbon-high",
+        variants: [{ id: "high", acpModelId: "gemini-4-carbon-high" }],
+      },
+    ]
+
+    const setModelCalls: string[] = []
+    const proc: ProbeableAcpProcess = {
+      onUpdate: undefined,
+      async setModel(_sessionId: string, modelId: string) {
+        setModelCalls.push(modelId)
+        if (modelId === "broken-model-high") {
+          throw new Error("unsupported model")
+        }
+        queueMicrotask(() => {
+          proc.onUpdate?.({ update: { sessionUpdate: "available_commands_update", availableCommands: [] } })
+          if (modelId === "claude-sonnet-5-5-high") {
+            setTimeout(() => {
+              proc.onUpdate?.({ update: { sessionUpdate: "usage_update", used: 0, size: 1_000_000 } })
+            }, 2)
+          } else if (modelId === "gemini-4-carbon-high") {
+            setTimeout(() => {
+              proc.onUpdate?.({ update: { sessionUpdate: "usage_update", used: 0, size: 1_048_576 } })
+            }, 2)
+          }
+        })
+      },
+    }
+
+    const result = await probeCatalogContextLimits(proc, "sess_1", "gemini-4-neon-high", catalog, {
+      initialSize: 1_048_576,
+      settleMs: 10,
+      timeoutMs: 80,
+    })
+
+    assert.deepEqual(setModelCalls, [
+      "claude-sonnet-5-5-high",
+      "broken-model-high",
+      "claude-opus-5-5-high",
+      "gemini-4-carbon-high",
+    ])
+    assert.equal(result[0]?.contextLimit, 1_048_576)
+    assert.equal(result[1]?.contextLimit, 1_000_000)
+    assert.equal(result[2]?.contextLimit, undefined)
+    assert.equal(result[3]?.contextLimit, 1_000_000)
+    assert.equal(result[4]?.contextLimit, 1_048_576)
   })
 })
 

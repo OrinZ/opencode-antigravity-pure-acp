@@ -5,6 +5,9 @@ import os from "node:os"
 import path from "node:path"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
+export const DEFAULT_CONTEXT_LIMIT = 1_048_576
+export const DEFAULT_OUTPUT_LIMIT = 65_536
+const CLAUDE_FALLBACK_CONTEXT_LIMIT = 1_000_000
 
 const OAUTH_COLLIDING_ENV_KEYS = [
   "GEMINI_API_KEY",
@@ -82,6 +85,18 @@ export type AcpDiscoveredModel = {
   family: string
   defaultAcpModelId: string
   variants: AcpModelVariant[]
+  contextLimit?: number
+}
+
+export type ProbeableAcpProcess = {
+  onUpdate?: (params: any) => void
+  setModel: (sessionId: string, modelId: string) => Promise<any>
+}
+
+export type ProbeContextLimitsOptions = {
+  initialSize?: number
+  settleMs?: number
+  timeoutMs?: number
 }
 
 type AcpProcessOptions = {
@@ -391,9 +406,13 @@ function parseNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined
 }
 
+function extractRawContextLimit(raw: any): number | undefined {
+  const limit = parseNumber(raw?.contextLimit ?? raw?.contextWindow ?? raw?.maxContextTokens)
+  return limit !== undefined && limit > 0 ? limit : undefined
+}
+
 export function buildModelCatalog(sessionInfo: any): AcpDiscoveredModel[] {
-  const available: Array<{ modelId?: string; name?: string }> =
-    sessionInfo?.models?.availableModels ?? []
+  const available: Array<any> = sessionInfo?.models?.availableModels ?? []
   const options: Array<any> = sessionInfo?.configOptions ?? []
   const modelOption = options.find((o) => o?.id === "model")
   const baseIds: string[] = (modelOption?.options ?? [])
@@ -407,37 +426,48 @@ export function buildModelCatalog(sessionInfo: any): AcpDiscoveredModel[] {
     }
   }
 
-  const known = new Map<string, { id: string; name: string }>()
+  const known = new Map<string, { id: string; name: string; raw: any }>()
   for (const m of available) {
     const id = String(m.modelId ?? "")
     if (!id) continue
-    known.set(id, { id, name: String(m.name ?? id) })
+    known.set(id, { id, name: String(m.name ?? id), raw: m })
   }
 
   const catalog: AcpDiscoveredModel[] = []
   for (const base of baseIds) {
     const variants: AcpModelVariant[] = []
-    for (const [id, info] of known) {
-      if (id === base || id.startsWith(`${base}-`)) {
-        const suffix = id === base ? "" : id.slice(base.length + 1)
-        variants.push({ id: suffix || "default", acpModelId: id })
-      }
+    for (const [id] of known) {
+      if (id !== base && !id.startsWith(`${base}-`)) continue
+      const belongsToLongerBase = baseIds.some(
+        (other) => other !== base && other.length > base.length && (id === other || id.startsWith(`${other}-`)),
+      )
+      if (belongsToLongerBase) continue
+      const suffix = id === base ? "" : id.slice(base.length + 1)
+      variants.push({ id: suffix || "default", acpModelId: id })
     }
     variants.sort((a, b) => {
       const order = ["low", "medium", "high", "xhigh", "max", "default"]
       return order.indexOf(a.id) - order.indexOf(b.id)
     })
-    const optionLabel = (modelOption?.options ?? []).find((o: any) => o?.value === base)?.name
+    const optionEntry = (modelOption?.options ?? []).find((o: any) => o?.value === base)
+    const optionLabel = optionEntry?.name
+    const resolvedVariants = variants.length > 0 ? variants : [{ id: "default", acpModelId: base }]
+    const defaultAcpModelId =
+      resolvedVariants.find((v) => v.id === "high")?.acpModelId ??
+      resolvedVariants.find((v) => v.id === "medium")?.acpModelId ??
+      resolvedVariants[0]?.acpModelId ??
+      base
+    const rawLimit =
+      extractRawContextLimit(optionEntry) ??
+      extractRawContextLimit(known.get(defaultAcpModelId)?.raw) ??
+      extractRawContextLimit(known.get(base)?.raw)
     catalog.push({
       id: base,
       name: String(optionLabel ?? known.get(base)?.name ?? base),
       family: base,
-      defaultAcpModelId:
-        variants.find((v) => v.id === "high")?.acpModelId ??
-        variants.find((v) => v.id === "medium")?.acpModelId ??
-        variants[0]?.acpModelId ??
-        base,
-      variants: variants.length > 0 ? variants : [{ id: "default", acpModelId: base }],
+      defaultAcpModelId,
+      variants: resolvedVariants,
+      ...(rawLimit !== undefined ? { contextLimit: rawLimit } : {}),
     })
   }
   return catalog
@@ -457,18 +487,139 @@ export function fallbackCatalog(): AcpDiscoveredModel[] {
     family: id,
     defaultAcpModelId: `${id}-high`,
     variants: levels.map((level) => ({ id: level, acpModelId: `${id}-${level}` })),
+    contextLimit: id.startsWith("claude-") ? CLAUDE_FALLBACK_CONTEXT_LIMIT : DEFAULT_CONTEXT_LIMIT,
   }))
+}
+
+/** Probe per-model context window sizes via session/set_model usage_update notifications. */
+export async function probeCatalogContextLimits(
+  proc: ProbeableAcpProcess,
+  sessionId: string,
+  currentModelId: string | undefined,
+  catalog: AcpDiscoveredModel[],
+  options: ProbeContextLimitsOptions = {},
+): Promise<AcpDiscoveredModel[]> {
+  if (!sessionId || catalog.length === 0) return catalog
+
+  const settleMs = options.settleMs ?? 80
+  const timeoutMs = options.timeoutMs ?? 600
+  let currentSize =
+    options.initialSize !== undefined && Number.isFinite(options.initialSize) && options.initialSize > 0
+      ? options.initialSize
+      : undefined
+  let stepSawCommands = false
+  let stepSawUsage = false
+  let stepNotify: (() => void) | undefined
+
+  const prevOnUpdate = proc.onUpdate
+  proc.onUpdate = (params: any) => {
+    try {
+      prevOnUpdate?.(params)
+    } catch {}
+    const update = params?.update ?? params ?? {}
+    const kind = String(update.sessionUpdate ?? update.session_update ?? "")
+    if (kind === "available_commands_update") {
+      stepSawCommands = true
+      stepNotify?.()
+    } else if (kind === "usage_update") {
+      const size = parseNumber(update.size)
+      if (size !== undefined && size > 0) currentSize = size
+      stepSawUsage = true
+      stepNotify?.()
+    }
+  }
+
+  const waitForStepUpdate = (): Promise<void> => {
+    if (stepSawCommands && stepSawUsage) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let resolved = false
+      let settleTimer: NodeJS.Timeout | undefined
+      let hardTimer: NodeJS.Timeout | undefined
+
+      const done = () => {
+        if (resolved) return
+        resolved = true
+        stepNotify = undefined
+        if (settleTimer) clearTimeout(settleTimer)
+        if (hardTimer) clearTimeout(hardTimer)
+        resolve()
+      }
+
+      const check = () => {
+        if (stepSawCommands && stepSawUsage) {
+          done()
+          return
+        }
+        if ((stepSawCommands || stepSawUsage) && !settleTimer) {
+          settleTimer = setTimeout(done, settleMs)
+        }
+      }
+
+      hardTimer = setTimeout(done, timeoutMs)
+      stepNotify = check
+      check()
+    })
+  }
+
+  try {
+    if (currentSize === undefined) {
+      await waitForStepUpdate()
+    }
+    if (currentSize !== undefined && currentModelId) {
+      for (const m of catalog) {
+        if (m.defaultAcpModelId === currentModelId || m.variants.some((v) => v.acpModelId === currentModelId)) {
+          if (m.contextLimit === undefined) m.contextLimit = currentSize
+        }
+      }
+    }
+
+    let activeAcpModelId = currentModelId
+    for (const m of catalog) {
+      if (m.contextLimit !== undefined && m.contextLimit > 0) continue
+      if (m.defaultAcpModelId === activeAcpModelId) {
+        if (currentSize !== undefined) m.contextLimit = currentSize
+        continue
+      }
+      stepSawCommands = false
+      stepSawUsage = false
+      try {
+        await proc.setModel(sessionId, m.defaultAcpModelId)
+      } catch {
+        continue
+      }
+      activeAcpModelId = m.defaultAcpModelId
+      await waitForStepUpdate()
+      if (currentSize !== undefined) m.contextLimit = currentSize
+    }
+  } finally {
+    proc.onUpdate = prevOnUpdate
+  }
+
+  return catalog
 }
 
 export async function discoverCatalog(cwd: string): Promise<AcpDiscoveredModel[]> {
   const proc = new AcpProcess({ cwd })
   try {
+    let initialSize: number | undefined
+    proc.onUpdate = (params: any) => {
+      const update = params?.update ?? params ?? {}
+      const kind = String(update.sessionUpdate ?? update.session_update ?? "")
+      if (kind === "usage_update") {
+        const size = parseNumber(update.size)
+        if (size !== undefined && size > 0) initialSize = size
+      }
+    }
     await proc.initialize()
     await proc.authenticate()
     const info = await proc.newSession(cwd)
     const sessionId = String(info?.sessionId ?? "")
+    const catalog = buildModelCatalog(info)
+    if (sessionId && catalog.length > 0) {
+      await probeCatalogContextLimits(proc, sessionId, info?.models?.currentModelId, catalog, { initialSize })
+    }
     if (sessionId) await proc.closeSession(sessionId)
-    return buildModelCatalog(info)
+    return catalog
   } finally {
     await proc.dispose()
   }

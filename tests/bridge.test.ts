@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  Bridge,
   buildPromptBlocks,
   buildUsage,
   extractToolContentText,
@@ -84,6 +85,208 @@ describe("buildUsage", () => {
         reasoning: undefined,
       },
     })
+  })
+
+  it("prioritizes live contextUsed over cumulative multi-tool tokens and preserves cache ratio", () => {
+    assert.deepEqual(
+      buildUsage(
+        {
+          inputTokens: 11001,
+          outputTokens: 47,
+          cachedReadTokens: 0,
+          cachedWriteTokens: 0,
+          thoughtTokens: 43,
+          totalTokens: 11048,
+        },
+        11048,
+      ),
+      {
+        inputTokens: { total: 11001, noCache: 11001, cacheRead: 0, cacheWrite: 0 },
+        outputTokens: { total: 47, text: 4, reasoning: 43 },
+      },
+    )
+
+    const geminiMultiTool = buildUsage(
+      {
+        inputTokens: 5030,
+        outputTokens: 96,
+        cachedReadTokens: 17955,
+        cachedWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 23081,
+      },
+      11927,
+    )
+    assert.deepEqual(geminiMultiTool, {
+      inputTokens: { total: 11831, noCache: 2589, cacheRead: 9242, cacheWrite: 0 },
+      outputTokens: { total: 96, text: 96, reasoning: 0 },
+    })
+    assert.equal(geminiMultiTool.inputTokens.total + geminiMultiTool.outputTokens.total, 11927)
+    const geminiExpectedRatio = 17955 / 22985
+    const geminiActualRatio = geminiMultiTool.inputTokens.cacheRead / geminiMultiTool.inputTokens.total
+    assert.ok(Math.abs(geminiActualRatio - geminiExpectedRatio) < 0.001)
+
+    assert.deepEqual(
+      buildUsage(
+        {
+          inputTokens: 1226,
+          outputTokens: 85,
+          cachedReadTokens: 31127,
+          cachedWriteTokens: 0,
+          thoughtTokens: 0,
+          totalTokens: 32438,
+        },
+        16547,
+      ),
+      {
+        inputTokens: { total: 16462, noCache: 624, cacheRead: 15838, cacheWrite: 0 },
+        outputTokens: { total: 85, text: 85, reasoning: 0 },
+      },
+    )
+
+    const compactedTurn = buildUsage(
+      {
+        inputTokens: 120000,
+        cachedReadTokens: 645000,
+        outputTokens: 12000,
+        thoughtTokens: 5000,
+        totalTokens: 777000,
+      },
+      45000,
+    )
+    assert.deepEqual(compactedTurn, {
+      inputTokens: { total: 33000, noCache: 5176, cacheRead: 27824, cacheWrite: undefined },
+      outputTokens: { total: 12000, text: 7000, reasoning: 5000 },
+    })
+    assert.equal(compactedTurn.inputTokens.total + compactedTurn.outputTokens.total, 45000)
+  })
+
+  it("distinguishes exclusive vs inclusive inputTokens and clamps edge cases", () => {
+    assert.deepEqual(
+      buildUsage({
+        inputTokens: 5030,
+        outputTokens: 96,
+        cachedReadTokens: 17955,
+        cachedWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 23081,
+      }),
+      {
+        inputTokens: { total: 22985, noCache: 5030, cacheRead: 17955, cacheWrite: 0 },
+        outputTokens: { total: 96, text: 96, reasoning: 0 },
+      },
+    )
+
+    assert.deepEqual(
+      buildUsage({
+        inputTokens: 1000,
+        cachedReadTokens: 700,
+        outputTokens: 300,
+        totalTokens: 1300,
+      }),
+      {
+        inputTokens: { total: 1000, noCache: 300, cacheRead: 700, cacheWrite: undefined },
+        outputTokens: { total: 300, text: 300, reasoning: undefined },
+      },
+    )
+
+    assert.deepEqual(
+      buildUsage(
+        {
+          inputTokens: 500,
+          outputTokens: 100,
+          totalTokens: 600,
+        },
+        0,
+      ),
+      {
+        inputTokens: { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 100, text: 100, reasoning: undefined },
+      },
+    )
+
+    assert.deepEqual(
+      buildUsage(
+        {
+          inputTokens: 500,
+          outputTokens: 300,
+          cachedReadTokens: 100,
+          totalTokens: 800,
+        },
+        150,
+      ),
+      {
+        inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: undefined },
+        outputTokens: { total: 300, text: 300, reasoning: undefined },
+      },
+    )
+  })
+})
+
+describe("Bridge catalog limits and caching", () => {
+  it("records runtime model context limits and invalidates incomplete caches", async () => {
+    const store = new Map<string, any>()
+    let reloadCount = 0
+    const bridge = new Bridge(
+      {
+        storage: {
+          get: async (k: string) => store.get(k),
+          set: async (k: string, v: any) => {
+            store.set(k, v)
+          },
+          remove: async (k: string) => {
+            store.delete(k)
+          },
+        },
+      },
+      process.cwd(),
+      () => {
+        reloadCount++
+      },
+    )
+
+    assert.equal(bridge.recordModelContextLimit("claude-sonnet-5-5", 1_000_000), false)
+    assert.equal(reloadCount, 0)
+
+    assert.equal(bridge.recordModelContextLimit("claude-sonnet-5-5", 200_000), true)
+    assert.equal(reloadCount, 1)
+    const updated = bridge.catalog.find((m) => m.id === "claude-sonnet-5-5")
+    assert.equal(updated?.contextLimit, 200_000)
+
+    assert.equal(bridge.recordModelContextLimit("claude-sonnet-5-5", 200_000), false)
+    assert.equal(bridge.recordModelContextLimit("unknown-model", 500_000), false)
+    assert.equal(reloadCount, 1)
+
+    await new Promise((r) => setTimeout(r, 0))
+    const persisted = store.get("antigravity-acp:model-catalog:v2")
+    assert.equal(persisted?.version, 2)
+    assert.equal(
+      persisted?.models?.find((m: any) => m.id === "claude-sonnet-5-5")?.contextLimit,
+      200_000,
+    )
+
+    store.set("antigravity-acp:model-catalog:v2", {
+      version: 2,
+      updatedAt: Date.now(),
+      models: [{ id: "m1", name: "M1", family: "m1", defaultAcpModelId: "m1", variants: [{ id: "default", acpModelId: "m1" }] }],
+    })
+    assert.equal(await bridge.loadCatalog(), true)
+
+    store.set("antigravity-acp:model-catalog:v2", {
+      version: 2,
+      updatedAt: Date.now(),
+      models: [
+        {
+          id: "m1",
+          name: "M1",
+          family: "m1",
+          defaultAcpModelId: "m1",
+          variants: [{ id: "default", acpModelId: "m1" }],
+          contextLimit: 1_000_000,
+        },
+      ],
+    })
+    assert.equal(await bridge.loadCatalog(), false)
   })
 })
 
