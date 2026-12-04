@@ -6,7 +6,7 @@ import {
   DEFAULT_OUTPUT_LIMIT,
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
-import { Bridge } from "./bridge.ts"
+import { Bridge, sanitizeContextMessages } from "./bridge.ts"
 import { installOpenChamberProviderLogo } from "./openchamber-icon.ts"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: string): any[] {
@@ -21,7 +21,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: st
     settings: { antigravityBridgeGeneration: generation },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      input: ["text", "image", "pdf"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
@@ -122,20 +122,11 @@ export default Plugin.define({
         input.system = []
         input.tools = {}
         if (!Array.isArray(input.messages)) return
-        input.messages = input.messages.map((msg: any) => {
-          if (!msg || !Array.isArray(msg.content)) return msg
-          const content = msg.content.filter((part: any) => {
-            if (!part || typeof part !== "object") return true
-            if (part.type === "compaction" || part.type === "effort") return false
-            if (part.type === "media" && part.media?.source?.type === "ref") return false
-            return true
-          })
-          if (content.length === msg.content.length) return msg
-          if (content.length === 0 && msg.role === "assistant") {
-            return { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] }
-          }
-          return { ...msg, content }
-        })
+        const sanitized = sanitizeContextMessages(input.messages)
+        input.messages = sanitized.messages
+        if (typeof input.sessionID === "string" && input.sessionID) {
+          bridge.recordPendingMediaRefs(input.sessionID, sanitized.latestUserMediaRefs)
+        }
       },
       { providerID: ACP_PROVIDER_ID as any },
     )

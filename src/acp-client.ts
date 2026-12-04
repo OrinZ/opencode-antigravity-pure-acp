@@ -70,9 +70,31 @@ type Pending = {
   cleanup?: () => void
 }
 
+export type AcpTextResourceContents = {
+  uri: string
+  mimeType?: string
+  text: string
+}
+
+export type AcpBlobResourceContents = {
+  uri: string
+  mimeType?: string
+  blob: string
+}
+
 export type AcpContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
+  | { type: "resource"; resource: AcpTextResourceContents | AcpBlobResourceContents }
+  | {
+      type: "resource_link"
+      uri: string
+      name: string
+      mimeType?: string
+      title?: string
+      description?: string
+      size?: number
+    }
 
 export type AcpModelVariant = {
   id: string
@@ -103,6 +125,7 @@ type AcpProcessOptions = {
   cwd: string
   binaryPath?: string
   dangerouslySkipPermissions?: boolean
+  spawnArgs?: string[]
 }
 
 export class AcpProcess {
@@ -112,6 +135,7 @@ export class AcpProcess {
 
   private nextId = 1
   private pending = new Map<number, Pending>()
+  private wirePending = new Map<number, { promise: Promise<void>; resolve: () => void }>()
   private buffer = ""
   private decoder = new StringDecoder("utf8")
   private stderrDecoder = new StringDecoder("utf8")
@@ -125,8 +149,8 @@ export class AcpProcess {
   onExit?: (code: number | null, signal: string | null) => void
 
   constructor(options: AcpProcessOptions) {
-    const args = ["acp", "--stdio", "--process-per-session"]
-    if (options.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions")
+    const args = options.spawnArgs ? [...options.spawnArgs] : ["acp", "--stdio", "--process-per-session"]
+    if (!options.spawnArgs && options.dangerouslySkipPermissions) args.push("--dangerously-skip-permissions")
 
     this.binary = options.binaryPath ?? resolveAgyBinary()
     this.cwd = options.cwd
@@ -206,9 +230,11 @@ export class AcpProcess {
     }
 
     if (msg.id !== undefined && ("result" in msg || "error" in msg)) {
-      const pending = this.pending.get(Number(msg.id))
+      const numId = Number(msg.id)
+      this.settleWirePending(numId)
+      const pending = this.pending.get(numId)
       if (!pending) return
-      this.pending.delete(Number(msg.id))
+      this.pending.delete(numId)
       pending.cleanup?.()
       if (pending.timer) clearTimeout(pending.timer)
       if (msg.error) {
@@ -228,10 +254,51 @@ export class AcpProcess {
     }
   }
 
-  private write(payload: any): boolean {
-    if (this.closed || !this.proc.stdin.writable) return false
+  private settleWirePending(id: number): void {
+    const entry = this.wirePending.get(id)
+    if (!entry) return
+    this.wirePending.delete(id)
+    entry.resolve()
+  }
+
+  async waitForIdle(timeoutMs = 3_000): Promise<boolean> {
+    if (this.wirePending.size === 0 || this.isClosed) return true
+    const promises = [...this.wirePending.values()].map((entry) => entry.promise)
+    if (timeoutMs <= 0) {
+      await Promise.all(promises)
+      return true
+    }
+    let timer: NodeJS.Timeout | undefined
     try {
-      return this.proc.stdin.write(JSON.stringify(payload) + "\n")
+      return await Promise.race([
+        Promise.all(promises).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  private write(payload: any, onWriteError?: (err: Error) => void): boolean {
+    if (
+      this.closed ||
+      this.proc.stdin.destroyed ||
+      this.proc.stdin.writableEnded ||
+      !this.proc.stdin.writable
+    ) {
+      return false
+    }
+    try {
+      const line = JSON.stringify(payload) + "\n"
+      // Node's Writable.write() returns false on highWaterMark (>16 KB) backpressure,
+      // not write failure. The payload is still buffered and flushed to agy stdin.
+      this.proc.stdin.write(line, "utf8", (err) => {
+        if (err && onWriteError) onWriteError(err)
+      })
+      return true
     } catch {
       return false
     }
@@ -245,13 +312,20 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", id, error: { code, message } })
   }
 
-  request(method: string, params: any, timeoutMs = 30_000, signal?: AbortSignal): Promise<any> {
+  request(
+    method: string,
+    params: any,
+    timeoutMs = 30_000,
+    signal?: AbortSignal,
+    trackWire = false,
+  ): Promise<any> {
     if (this.isClosed) return Promise.reject(new Error("ACP process is closed"))
     const id = this.nextId++
     return new Promise<any>((resolve, reject) => {
       const pending: Pending = { resolve, reject }
       if (timeoutMs > 0) {
         pending.timer = setTimeout(() => {
+          this.settleWirePending(id)
           this.pending.delete(id)
           pending.cleanup?.()
           reject(new Error(`ACP request ${method} timed out after ${timeoutMs}ms`))
@@ -277,8 +351,25 @@ export class AcpProcess {
         signal.addEventListener("abort", onAbort, { once: true })
         pending.cleanup = () => signal.removeEventListener("abort", onAbort)
       }
+      if (trackWire) {
+        let resolveWire!: () => void
+        const promise = new Promise<void>((res) => {
+          resolveWire = res
+        })
+        this.wirePending.set(id, { promise, resolve: resolveWire })
+      }
       this.pending.set(id, pending)
-      if (!this.write({ jsonrpc: "2.0", id, method, params })) {
+      const onWriteError = (err: Error) => {
+        this.settleWirePending(id)
+        const entry = this.pending.get(id)
+        if (!entry) return
+        this.pending.delete(id)
+        entry.cleanup?.()
+        if (entry.timer) clearTimeout(entry.timer)
+        entry.reject(err)
+      }
+      if (!this.write({ jsonrpc: "2.0", id, method, params }, onWriteError)) {
+        this.settleWirePending(id)
         this.pending.delete(id)
         pending.cleanup?.()
         if (pending.timer) clearTimeout(pending.timer)
@@ -333,7 +424,7 @@ export class AcpProcess {
 
   prompt(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<any> {
     this.setActiveSession(sessionId)
-    return this.request("session/prompt", { sessionId, prompt }, 0, signal)
+    return this.request("session/prompt", { sessionId, prompt }, 0, signal, true)
   }
 
   closeSession(sessionId: string): Promise<any> {
@@ -341,6 +432,9 @@ export class AcpProcess {
   }
 
   private rejectAll(error: any): void {
+    for (const id of [...this.wirePending.keys()]) {
+      this.settleWirePending(id)
+    }
     for (const [id, pending] of [...this.pending.entries()]) {
       this.pending.delete(id)
       pending.cleanup?.()

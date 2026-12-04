@@ -1,14 +1,23 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   Bridge,
   buildPromptBlocks,
   buildUsage,
   extractToolContentText,
+  extractUrlString,
   fileDataToBase64,
   finishReasonFor,
+  isTextMimeType,
   readHeader,
+  resolveLocalFilePath,
+  sanitizeContextMessages,
   toolResultText,
+  type BridgeAcpProcess,
 } from "../src/bridge.ts"
 
 describe("readHeader", () => {
@@ -306,12 +315,34 @@ describe("fileDataToBase64", () => {
 
     const sampleB64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU="
     assert.equal(fileDataToBase64(`data:image/png;base64,${sampleB64}`), sampleB64)
+    assert.equal(fileDataToBase64(`data:text/plain;charset=utf-8;base64,${sampleB64}`), sampleB64)
+    assert.equal(fileDataToBase64(new URL(`data:image/png;base64,${sampleB64}`)), sampleB64)
     assert.equal(fileDataToBase64(sampleB64), sampleB64)
 
     assert.equal(fileDataToBase64("https://example.com/image.png"), undefined)
+    assert.equal(fileDataToBase64(new URL("https://example.com/image.png")), undefined)
     assert.equal(fileDataToBase64("C:\\Users\\test\\file.png"), undefined)
     assert.equal(fileDataToBase64("blob:abc"), undefined)
     assert.equal(fileDataToBase64("short=="), undefined)
+  })
+})
+
+describe("attachment URL and MIME helpers", () => {
+  it("recognizes text/code MIME types and extracts file/http URLs", () => {
+    assert.equal(isTextMimeType("text/plain; charset=utf-8"), true)
+    assert.equal(isTextMimeType("application/json"), true)
+    assert.equal(isTextMimeType("application/ld+json"), true)
+    assert.equal(isTextMimeType("application/pdf"), false)
+    assert.equal(isTextMimeType("image/png"), false)
+
+    assert.equal(extractUrlString(new URL("https://example.com/a.pdf")), "https://example.com/a.pdf")
+    assert.equal(extractUrlString("  file:///C:/tmp/a.pdf "), "file:///C:/tmp/a.pdf")
+    assert.equal(extractUrlString(new URL("data:text/plain;base64,SGVsbG8=")), undefined)
+    assert.equal(extractUrlString("C:\\tmp\\a.pdf"), undefined)
+
+    const resolved = resolveLocalFilePath(pathToFileURL(path.resolve("package.json")).href)
+    assert.equal(resolved, path.resolve("package.json"))
+    assert.equal(resolveLocalFilePath("https://example.com/a.pdf"), undefined)
   })
 })
 
@@ -339,12 +370,698 @@ describe("buildPromptBlocks", () => {
     ])
   })
 
+  it("embeds inline text/code files as ACP resource blocks", () => {
+    const textBody = '{"ok":true,"count":42}'
+    const textB64 = Buffer.from(textBody, "utf8").toString("base64")
+    const mdBody = "# Notes\nHello world"
+    const mdB64 = Buffer.from(mdBody, "utf8").toString("base64")
+
+    const blocks = buildPromptBlocks([
+      {
+        role: "user",
+        content: [
+          {
+            type: "file",
+            mediaType: "application/json",
+            filename: "config.json",
+            data: `data:application/json;charset=utf-8;base64,${textB64}`,
+          },
+          {
+            type: "file",
+            mediaType: "text/markdown",
+            filename: "README.md",
+            data: mdB64,
+          },
+        ],
+      },
+    ])
+
+    assert.deepEqual(blocks, [
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:///config.json",
+          mimeType: "application/json",
+          text: textBody,
+        },
+      },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:///README.md",
+          mimeType: "text/markdown",
+          text: mdBody,
+        },
+      },
+    ])
+  })
+
+  it("stages inline PDFs and converts paired local OpenCode files without redundant staging", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-blocks-"))
+    try {
+      const localPdf = path.join(tmpDir, "local-doc.pdf")
+      const localTxt = path.join(tmpDir, "notes.txt")
+      const localPng = path.join(tmpDir, "pic.png")
+      fs.writeFileSync(localPdf, "%PDF-1.4\n")
+      fs.writeFileSync(localTxt, "hello local text")
+      const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+      fs.writeFileSync(localPng, pngBytes)
+
+      const stagedPayloads: Array<{ bytes: Uint8Array; filename?: string; mediaType: string }> = []
+      const stageOut = path.join(tmpDir, "staged-inline.pdf")
+      const blocks = buildPromptBlocks(
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: `Attached file: ${localPdf}` },
+              {
+                type: "file",
+                mediaType: "application/pdf",
+                filename: "local-doc.pdf",
+                data: Buffer.from("%PDF-1.4\n").toString("base64"),
+              },
+              { type: "text", text: `Attached file: ${localTxt}` },
+              {
+                type: "file",
+                mediaType: "text/plain",
+                filename: "notes.txt",
+                data: Buffer.from("hello local text").toString("base64"),
+              },
+              {
+                type: "file",
+                mediaType: "application/pdf",
+                filename: "pasted.pdf",
+                data: new Uint8Array([37, 80, 68, 70]),
+              },
+              {
+                type: "file",
+                mediaType: "application/pdf",
+                filename: "remote.pdf",
+                data: new URL("https://example.com/remote.pdf"),
+              },
+              {
+                type: "file",
+                mediaType: "image/png",
+                filename: "pic.png",
+                data: new URL(pathToFileURL(localPng).href),
+              },
+            ],
+          },
+        ],
+        {
+          stageFile: (bytes, filename, mediaType) => {
+            stagedPayloads.push({ bytes, filename, mediaType })
+            return stageOut
+          },
+        },
+      )
+
+      assert.equal(stagedPayloads.length, 1)
+      assert.equal(stagedPayloads[0]?.filename, "pasted.pdf")
+      assert.deepEqual(blocks, [
+        {
+          type: "resource_link",
+          uri: pathToFileURL(localPdf).href,
+          name: "local-doc.pdf",
+          mimeType: "application/pdf",
+        },
+        {
+          type: "resource",
+          resource: {
+            uri: pathToFileURL(localTxt).href,
+            mimeType: "text/plain",
+            text: "hello local text",
+          },
+        },
+        {
+          type: "resource_link",
+          uri: pathToFileURL(stageOut).href,
+          name: "pasted.pdf",
+          mimeType: "application/pdf",
+        },
+        {
+          type: "resource_link",
+          uri: "https://example.com/remote.pdf",
+          name: "remote.pdf",
+          mimeType: "application/pdf",
+        },
+        {
+          type: "image",
+          data: pngBytes.toString("base64"),
+          mimeType: "image/png",
+        },
+      ])
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("handles mediaRefs for local files, URLs, and opaque provider refs", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-mediarefs-"))
+    try {
+      const localImg = path.join(tmpDir, "shot.png")
+      const localPdf = path.join(tmpDir, "spec.pdf")
+      const imgBytes = Buffer.from([137, 80, 78, 71])
+      fs.writeFileSync(localImg, imgBytes)
+      fs.writeFileSync(localPdf, "%PDF-1.4\n")
+
+      const blocks = buildPromptBlocks(
+        [{ role: "user", content: [{ type: "text", text: "Check these" }] }],
+        {
+          mediaRefs: [
+            { id: pathToFileURL(localImg).href, mediaType: "image/png", filename: "shot.png" },
+            { id: localPdf, mediaType: "application/pdf", filename: "spec.pdf" },
+            { id: "https://example.com/doc.pdf", mediaType: "application/pdf", filename: "doc.pdf" },
+            { id: "file_123", provider: "openai", mediaType: "application/pdf", filename: "opaque.pdf" },
+          ],
+        },
+      )
+
+      assert.deepEqual(blocks, [
+        { type: "text", text: "Check these" },
+        { type: "image", data: imgBytes.toString("base64"), mimeType: "image/png" },
+        { type: "resource_link", uri: pathToFileURL(localPdf).href, name: "spec.pdf", mimeType: "application/pdf" },
+        { type: "resource_link", uri: "https://example.com/doc.pdf", name: "doc.pdf", mimeType: "application/pdf" },
+        {
+          type: "text",
+          text: "[Attached media reference: opaque.pdf (application/pdf, provider: openai, ref: file_123)]",
+        },
+      ])
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it("falls back to Continue. when no usable user content exists", () => {
     assert.deepEqual(buildPromptBlocks([]), [{ type: "text", text: "Continue." }])
     assert.deepEqual(
       buildPromptBlocks([{ role: "system", content: [{ type: "text", text: "ignored" }] }]),
       [{ type: "text", text: "Continue." }],
     )
+  })
+})
+
+describe("sanitizeContextMessages", () => {
+  it("resolves latest-user media refs without plain-object media parts and keeps fallbacks for others", () => {
+    const absPath = path.resolve("README.md")
+    const result = sanitizeContextMessages([
+      {
+        role: "user",
+        content: [
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "local", id: "file:///old.pdf" }, mediaType: "application/pdf" },
+            filename: "old.pdf",
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "compaction", provider: "openai", text: "summary" }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "effort", effort: "high", previous: "low" }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Analyze these" },
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "local", id: absPath }, mediaType: "text/markdown" },
+            filename: "README.md",
+          },
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "openai", id: "file_999" }, mediaType: "application/pdf" },
+            filename: "cloud.pdf",
+          },
+        ],
+      },
+    ])
+
+    assert.deepEqual(result.latestUserMediaRefs, [
+      { id: absPath, provider: "local", mediaType: "text/markdown", filename: "README.md" },
+    ])
+    assert.deepEqual(result.messages, [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "[Attached media reference: old.pdf (application/pdf, provider: local, ref: file:///old.pdf)]",
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "[Prior assistant step]" }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "[Prior assistant step]" }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Analyze these" },
+          {
+            type: "text",
+            text: "[Attached media reference: cloud.pdf (application/pdf, provider: openai, ref: file_999)]",
+          },
+        ],
+      },
+    ])
+  })
+})
+
+function createTestStorage() {
+  const map = new Map<string, any>()
+  return {
+    get: async (k: string) => map.get(k),
+    set: async (k: string, v: any) => {
+      map.set(k, v)
+    },
+    remove: async (k: string) => {
+      map.delete(k)
+    },
+  }
+}
+
+async function readAllChunks(stream: ReadableStream<any>): Promise<any[]> {
+  const reader = stream.getReader()
+  const chunks: any[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(value)
+  }
+  return chunks
+}
+
+describe("Bridge turn serialization and attachment lifecycle", () => {
+  it("cancels and drains in-flight turns before starting the next session/prompt", async () => {
+    const storage = createTestStorage()
+    const procs: any[] = []
+    let inflightPrompts = 0
+    let maxConcurrentPrompts = 0
+
+    const bridge = new Bridge(
+      {
+        storage,
+        session: {
+          get: async () => ({ location: { directory: process.cwd() } }),
+          update: async () => undefined,
+        },
+      },
+      process.cwd(),
+      () => undefined,
+      {
+        cancelDrainTimeoutMs: 500,
+        createProcess: () => {
+          let closed = false
+          let wireIdle = true
+          let resolveWireIdle: (() => void) | undefined
+          let promptCount = 0
+          const proc: BridgeAcpProcess & {
+            prompts: any[]
+            cancels: number
+          } = {
+            prompts: [],
+            cancels: 0,
+            get isClosed() {
+              return closed
+            },
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: "acp_1" }),
+            resumeSession: async (id) => ({ sessionId: id }),
+            setModel: async () => ({}),
+            setConfigOption: async () => ({}),
+            prompt: (sessionId, prompt, signal) => {
+              const idx = ++promptCount
+              proc.prompts.push({ sessionId, prompt })
+              inflightPrompts++
+              maxConcurrentPrompts = Math.max(maxConcurrentPrompts, inflightPrompts)
+              wireIdle = false
+              return new Promise((resolve, reject) => {
+                if (idx === 1) {
+                  const onAbort = () => {
+                    const err = new Error("ACP request aborted") as any
+                    err.name = "AbortError"
+                    reject(err)
+                    setTimeout(() => {
+                      proc.onUpdate?.({
+                        update: { sessionUpdate: "agent_message_chunk", content: { text: "STALE_TURN_1" } },
+                      })
+                      inflightPrompts--
+                      wireIdle = true
+                      resolveWireIdle?.()
+                      resolveWireIdle = undefined
+                    }, 35)
+                  }
+                  if (signal?.aborted) onAbort()
+                  else signal?.addEventListener("abort", onAbort, { once: true })
+                } else {
+                  setTimeout(() => {
+                    proc.onUpdate?.({
+                      update: { sessionUpdate: "agent_message_chunk", content: { text: "FRESH_TURN_2" } },
+                    })
+                    inflightPrompts--
+                    wireIdle = true
+                    resolveWireIdle?.()
+                    resolve({ stopReason: "end_turn" })
+                  }, 15)
+                }
+              })
+            },
+            closeSession: async () => undefined,
+            notify: (method) => {
+              if (method === "session/cancel") proc.cancels++
+            },
+            replyResult: () => undefined,
+            replyError: () => undefined,
+            setActiveSession: () => undefined,
+            waitForIdle: async (timeoutMs = 500) => {
+              if (wireIdle) return true
+              return await new Promise<boolean>((resolve) => {
+                const timer = setTimeout(() => resolve(false), timeoutMs)
+                resolveWireIdle = () => {
+                  clearTimeout(timer)
+                  resolve(true)
+                }
+              })
+            },
+            dispose: async () => {
+              closed = true
+            },
+          }
+          procs.push(proc)
+          return proc
+        },
+      },
+    )
+
+    const headers = { "x-opencode-session-id": "ses_overlap" }
+    const turn1 = await bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "first" }] }],
+    })
+    await new Promise((r) => setTimeout(r, 5))
+
+    const turn2 = await bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "second" }] }],
+    })
+
+    const [chunks1, chunks2] = await Promise.all([readAllChunks(turn1.stream), readAllChunks(turn2.stream)])
+    assert.equal(maxConcurrentPrompts, 1)
+    assert.equal(procs.length, 1)
+    assert.ok(procs[0].cancels >= 1)
+    assert.equal(procs[0].prompts.length, 2)
+
+    const finish1 = chunks1.find((c) => c.type === "finish")
+    assert.equal(finish1?.finishReason?.raw, "cancelled")
+
+    const text2 = chunks2
+      .filter((c) => c.type === "text-delta")
+      .map((c) => c.delta)
+      .join("")
+    assert.equal(text2, "FRESH_TURN_2")
+    assert.equal(chunks2.find((c) => c.type === "finish")?.finishReason?.raw, "end_turn")
+
+    await bridge.disposeAll()
+  })
+
+  it("supersedes queued turns on rapid triple overlap and serializes cold startup", async () => {
+    const storage = createTestStorage()
+    let spawnCount = 0
+    const promptsSent: string[] = []
+    let releaseInit!: () => void
+
+    const bridge = new Bridge(
+      {
+        storage,
+        session: {
+          get: async () => ({ location: { directory: process.cwd() } }),
+        },
+      },
+      process.cwd(),
+      () => undefined,
+      {
+        cancelDrainTimeoutMs: 300,
+        createProcess: () => {
+          spawnCount++
+          let closed = false
+          const proc: BridgeAcpProcess = {
+            get isClosed() {
+              return closed
+            },
+            initialize: () =>
+              new Promise((resolve) => {
+                releaseInit = () => resolve({})
+              }),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: "acp_cold" }),
+            resumeSession: async (id) => ({ sessionId: id }),
+            setModel: async () => ({}),
+            setConfigOption: async () => ({}),
+            prompt: async (_sid, blocks) => {
+              const firstText = blocks.find((b) => b.type === "text")
+              promptsSent.push(firstText && firstText.type === "text" ? firstText.text : "")
+              proc.onUpdate?.({
+                update: { sessionUpdate: "agent_message_chunk", content: { text: "WINNER" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            closeSession: async () => undefined,
+            notify: () => undefined,
+            replyResult: () => undefined,
+            replyError: () => undefined,
+            setActiveSession: () => undefined,
+            waitForIdle: async () => true,
+            dispose: async () => {
+              closed = true
+            },
+          }
+          return proc
+        },
+      },
+    )
+
+    const headers = { "x-opencode-session-id": "ses_triple" }
+    const p1 = bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "msg1" }] }],
+    })
+    await new Promise((r) => setTimeout(r, 5))
+    const p2 = bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "msg2" }] }],
+    })
+    const p3 = bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "msg3" }] }],
+    })
+
+    releaseInit()
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+    const [c1, c2, c3] = await Promise.all([
+      readAllChunks(r1.stream),
+      readAllChunks(r2.stream),
+      readAllChunks(r3.stream),
+    ])
+
+    assert.equal(spawnCount, 1)
+    assert.deepEqual(promptsSent, ["msg3"])
+    assert.equal(c1.find((c) => c.type === "finish")?.finishReason?.raw, "cancelled")
+    assert.equal(c2.find((c) => c.type === "finish")?.finishReason?.raw, "cancelled")
+    assert.equal(
+      c3.filter((c) => c.type === "text-delta").map((c) => c.delta).join(""),
+      "WINNER",
+    )
+
+    await bridge.disposeAll()
+  })
+
+  it("recycles a stuck process when cancel drain times out and resumes on a fresh process", async () => {
+    const storage = createTestStorage()
+    const events: string[] = []
+    let procIndex = 0
+
+    const bridge = new Bridge(
+      {
+        storage,
+        session: {
+          get: async () => ({ location: { directory: process.cwd() } }),
+        },
+      },
+      process.cwd(),
+      () => undefined,
+      {
+        cancelDrainTimeoutMs: 40,
+        createProcess: () => {
+          const myIndex = ++procIndex
+          let closed = false
+          const proc: BridgeAcpProcess = {
+            get isClosed() {
+              return closed
+            },
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => {
+              events.push(`p${myIndex}:new`)
+              return { sessionId: "acp_sticky" }
+            },
+            resumeSession: async (id) => {
+              events.push(`p${myIndex}:resume:${id}`)
+              return { sessionId: id }
+            },
+            setModel: async () => ({}),
+            setConfigOption: async () => ({}),
+            prompt: async (_sid, _blocks, signal) => {
+              events.push(`p${myIndex}:prompt`)
+              if (myIndex === 1) {
+                return await new Promise((_resolve, reject) => {
+                  signal?.addEventListener("abort", () => {
+                    const err = new Error("ACP request aborted") as any
+                    err.name = "AbortError"
+                    reject(err)
+                  })
+                })
+              }
+              proc.onUpdate?.({
+                update: { sessionUpdate: "agent_message_chunk", content: { text: "RESUMED_OK" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            closeSession: async () => undefined,
+            notify: () => undefined,
+            replyResult: () => undefined,
+            replyError: () => undefined,
+            setActiveSession: () => undefined,
+            waitForIdle: async () => myIndex !== 1,
+            dispose: async () => {
+              events.push(`p${myIndex}:dispose`)
+              closed = true
+            },
+          }
+          return proc
+        },
+      },
+    )
+
+    const headers = { "x-opencode-session-id": "ses_recycle" }
+    const turn1 = await bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "hang" }] }],
+    })
+    await new Promise((r) => setTimeout(r, 5))
+
+    const turn2 = await bridge.doStream("gemini-4-carbon", {
+      headers,
+      prompt: [{ role: "user", content: [{ type: "text", text: "recover" }] }],
+    })
+    const [c1, c2] = await Promise.all([readAllChunks(turn1.stream), readAllChunks(turn2.stream)])
+
+    assert.equal(c1.find((c) => c.type === "finish")?.finishReason?.raw, "cancelled")
+    assert.equal(
+      c2.filter((c) => c.type === "text-delta").map((c) => c.delta).join(""),
+      "RESUMED_OK",
+    )
+    assert.deepEqual(events, [
+      "p1:new",
+      "p1:prompt",
+      "p1:dispose",
+      "p2:resume:acp_sticky",
+      "p2:prompt",
+    ])
+
+    await bridge.disposeAll()
+  })
+
+  it("stages inline PDFs for doStream and cleans up staged directory on disposeSession", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-stage-test-"))
+    const storage = createTestStorage()
+    const capturedBlocks: any[] = []
+    let stagedFilePath = ""
+
+    const bridge = new Bridge(
+      {
+        storage,
+        session: {
+          get: async () => ({ location: { directory: process.cwd() } }),
+        },
+      },
+      process.cwd(),
+      () => undefined,
+      {
+        stageRootDir: tmpRoot,
+        createProcess: () => {
+          let closed = false
+          const proc: BridgeAcpProcess = {
+            get isClosed() {
+              return closed
+            },
+            initialize: async () => ({}),
+            authenticate: async () => ({}),
+            newSession: async () => ({ sessionId: "acp_pdf" }),
+            resumeSession: async (id) => ({ sessionId: id }),
+            setModel: async () => ({}),
+            setConfigOption: async () => ({}),
+            prompt: async (_sid, blocks) => {
+              capturedBlocks.push(...blocks)
+              const link = blocks.find((b) => b.type === "resource_link")
+              if (link && link.type === "resource_link") {
+                stagedFilePath = resolveLocalFilePath(link.uri) ?? ""
+              }
+              return { stopReason: "end_turn" }
+            },
+            closeSession: async () => undefined,
+            notify: () => undefined,
+            replyResult: () => undefined,
+            replyError: () => undefined,
+            setActiveSession: () => undefined,
+            waitForIdle: async () => true,
+            dispose: async () => {
+              closed = true
+            },
+          }
+          return proc
+        },
+      },
+    )
+
+    try {
+      const pdfBytes = Buffer.from("%PDF-1.4\n%test\n", "utf8")
+      const res = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_pdf" },
+        prompt: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Read this PDF" },
+              { type: "file", mediaType: "application/pdf", filename: "handout.pdf", data: pdfBytes },
+            ],
+          },
+        ],
+      })
+      await readAllChunks(res.stream)
+
+      assert.equal(capturedBlocks[1]?.type, "resource_link")
+      assert.ok(stagedFilePath.startsWith(tmpRoot))
+      assert.equal(fs.existsSync(stagedFilePath), true)
+      assert.deepEqual(fs.readFileSync(stagedFilePath), pdfBytes)
+
+      const state = bridge.sessions.get("ses_pdf")!
+      const stagedDir = state.stagedDir!
+      await bridge.disposeSession(state)
+      assert.equal(fs.existsSync(stagedDir), false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })
 

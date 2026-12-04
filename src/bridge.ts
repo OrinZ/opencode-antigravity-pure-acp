@@ -1,3 +1,7 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   ACP_PROVIDER_ID,
   AcpProcess,
@@ -13,18 +17,68 @@ const CATALOG_KEY = "antigravity-acp:model-catalog:v2"
 const COOLDOWN_KEY = "antigravity-acp:cooldown"
 const SESSION_PREFIX = "antigravity-acp:session:"
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS = 3_000
+const MAX_EMBEDDED_TEXT_BYTES = 256 * 1024
+const MAX_LOCAL_IMAGE_BYTES = 10 * 1024 * 1024
 const QUOTA_PATTERN = /RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED|API error \(attempt \d+\)/i
+
+export type PendingMediaRef = {
+  id: string
+  provider?: string
+  mediaType?: string
+  filename?: string
+}
+
+export type BuildPromptBlocksOptions = {
+  stageFile?: (bytes: Uint8Array, filename: string | undefined, mediaType: string) => string | undefined
+  readLocalFile?: (filePath: string, maxBytes: number) => Uint8Array | undefined
+  fileExists?: (filePath: string) => boolean
+  mediaRefs?: readonly PendingMediaRef[]
+}
+
+export type BridgeAcpProcess = {
+  readonly isClosed: boolean
+  onUpdate?: (params: any) => void
+  onServerRequest?: (msg: any) => void
+  onAbortRequest?: () => void
+  onExit?: (code: number | null, signal: string | null) => void
+  initialize: () => Promise<any>
+  authenticate: () => Promise<any>
+  newSession: (cwd: string) => Promise<any>
+  resumeSession: (sessionId: string, cwd: string) => Promise<any>
+  setModel: (sessionId: string, modelId: string) => Promise<any>
+  setConfigOption: (sessionId: string, configId: string, value: string) => Promise<any>
+  prompt: (sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal) => Promise<any>
+  closeSession: (sessionId: string) => Promise<any>
+  notify: (method: string, params: any) => void
+  replyResult: (id: string | number, result: any) => void
+  replyError: (id: string | number, code: number, message: string) => void
+  setActiveSession: (sessionId: string | undefined) => void
+  waitForIdle: (timeoutMs?: number) => Promise<boolean>
+  dispose: () => Promise<void>
+}
+
+export type BridgeOptions = {
+  cancelDrainTimeoutMs?: number
+  createProcess?: (cwd: string) => BridgeAcpProcess
+  stageRootDir?: string
+}
 
 type SessionState = {
   sessionID: string
   cwd: string
-  proc?: AcpProcess
+  proc?: BridgeAcpProcess
   acpSessionId?: string
   activeModelId?: string
   lastModelId?: string
   lastVariant?: string
   lastContextUsed?: number
   activeTurn?: TurnState
+  turnEpoch: number
+  setupTail: Promise<void>
+  stagedDir?: string
+  stagedSeq: number
+  pendingMediaRefs?: PendingMediaRef[]
 }
 
 type TurnState = {
@@ -37,6 +91,9 @@ type TurnState = {
   permissionCancels: Set<() => void>
   finished: boolean
   abortedOnQuota: boolean
+  abortController: AbortController
+  done: Promise<void>
+  resolveDone: () => void
 }
 
 type CatalogChange = () => void
@@ -140,19 +197,343 @@ export function finishReasonFor(raw: string | undefined): any {
   }
 }
 
+const TEXT_APPLICATION_MIMES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/typescript",
+  "application/x-javascript",
+  "application/x-typescript",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/sql",
+  "application/graphql",
+  "application/x-sh",
+  "application/ecmascript",
+])
+
+const MIME_EXTENSIONS: Record<string, string> = {
+  "application/pdf": ".pdf",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "text/csv": ".csv",
+  "text/html": ".html",
+  "application/json": ".json",
+  "application/xml": ".xml",
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+}
+
+export function isTextMimeType(mediaType: string): boolean {
+  const mime = mediaType.split(";")[0]?.trim().toLowerCase() ?? ""
+  if (!mime) return false
+  if (mime.startsWith("text/")) return true
+  if (TEXT_APPLICATION_MIMES.has(mime)) return true
+  return mime.startsWith("application/") && (mime.endsWith("+json") || mime.endsWith("+xml"))
+}
+
+export function extractUrlString(data: any): string | undefined {
+  if (data instanceof URL) {
+    return data.protocol === "data:" ? undefined : data.href
+  }
+  if (typeof data !== "string") return undefined
+  const trimmed = data.trim()
+  return /^(?:file|https?):\/\//i.test(trimmed) ? trimmed : undefined
+}
+
+export function resolveLocalFilePath(value: string): string | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed)
+    } catch {
+      return undefined
+    }
+  }
+  return path.isAbsolute(trimmed) ? trimmed : undefined
+}
+
+function extensionForMime(mediaType: string): string {
+  const mime = mediaType.split(";")[0]?.trim().toLowerCase() ?? ""
+  return MIME_EXTENSIONS[mime] ?? ".bin"
+}
+
+function sanitizeFilename(name: string | undefined, mediaType: string): string {
+  const rawBase = name ? path.win32.basename(name.trim()) : ""
+  const cleaned = rawBase.replace(/[^a-zA-Z0-9._-]/g, "_")
+  const safeBase = !cleaned || /^\.+$/.test(cleaned) ? "attachment" : cleaned
+  if (path.extname(safeBase)) return safeBase
+  return `${safeBase}${extensionForMime(mediaType)}`
+}
+
+function defaultFileExists(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function defaultReadLocalFile(filePath: string, maxBytes: number): Uint8Array | undefined {
+  try {
+    const st = fs.statSync(filePath)
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return undefined
+    return fs.readFileSync(filePath)
+  } catch {
+    return undefined
+  }
+}
+
+function formatMediaRefFallback(ref: PendingMediaRef): string {
+  const label = ref.filename || ref.id || "attachment"
+  const metaParts: string[] = []
+  if (ref.mediaType) metaParts.push(ref.mediaType)
+  if (ref.provider) metaParts.push(`provider: ${ref.provider}`)
+  if (ref.filename && ref.id && ref.filename !== ref.id) metaParts.push(`ref: ${ref.id}`)
+  const suffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : ""
+  return `[Attached media reference: ${label}${suffix}]`
+}
+
+function isResolvableMediaRefId(id: string): boolean {
+  const trimmed = id.trim()
+  if (!trimmed) return false
+  return /^(?:file|https?):\/\//i.test(trimmed) || path.isAbsolute(trimmed)
+}
+
+/**
+ * Strip outer-harness compaction/effort markers and resolve or translate OpenCode
+ * media ref parts before the AI SDK adapter rejects them.
+ */
+export function sanitizeContextMessages(messages: any): {
+  messages: any
+  latestUserMediaRefs: PendingMediaRef[]
+} {
+  if (!Array.isArray(messages)) return { messages, latestUserMediaRefs: [] }
+  let lastUserIndex = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      lastUserIndex = i
+      break
+    }
+  }
+
+  const latestUserMediaRefs: PendingMediaRef[] = []
+  const sanitized = messages.map((msg: any, msgIndex: number) => {
+    if (!msg || !Array.isArray(msg.content)) return msg
+    let changed = false
+    const content: any[] = []
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") {
+        content.push(part)
+        continue
+      }
+      if (part.type === "compaction" || part.type === "effort") {
+        changed = true
+        continue
+      }
+      if (part.type === "media" && part.media?.source?.type === "ref") {
+        changed = true
+        const ref: PendingMediaRef = {
+          id: String(part.media.source.id ?? "").trim(),
+          ...(typeof part.media.source.provider === "string" && part.media.source.provider.trim()
+            ? { provider: part.media.source.provider.trim() }
+            : {}),
+          ...((typeof part.media.mediaType === "string" && part.media.mediaType.trim()) ||
+          (typeof part.media.source.mediaType === "string" && part.media.source.mediaType.trim())
+            ? {
+                mediaType: String(part.media.mediaType ?? part.media.source.mediaType ?? "").trim(),
+              }
+            : {}),
+          ...(typeof part.filename === "string" && part.filename.trim()
+            ? { filename: part.filename.trim() }
+            : {}),
+        }
+        if (msgIndex === lastUserIndex && isResolvableMediaRefId(ref.id)) {
+          latestUserMediaRefs.push(ref)
+        } else {
+          content.push({ type: "text", text: formatMediaRefFallback(ref) })
+        }
+        continue
+      }
+      content.push(part)
+    }
+
+    if (!changed) return msg
+    if (content.length === 0 && msg.role === "assistant") {
+      return { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] }
+    }
+    return { ...msg, content }
+  })
+
+  return { messages: sanitized, latestUserMediaRefs }
+}
+
 export function fileDataToBase64(data: any): string | undefined {
   if (data instanceof Uint8Array) return Buffer.from(data).toString("base64")
+  if (data instanceof URL) {
+    if (data.protocol !== "data:") return undefined
+    data = data.href
+  }
   if (typeof data !== "string") return undefined
-  if (data.startsWith("data:")) {
-    const match = /^data:[^;]+;base64,(.*)$/s.exec(data)
+  if (/^data:/i.test(data)) {
+    const match = /^data:[^;,]+(?:;[^,]*)*;base64,(.*)$/is.exec(data)
     return match?.[1] || undefined
   }
   if (data.includes("://") || data.includes("\\") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) return undefined
-  if (data.length < 32 || data.length % 4 !== 0) return undefined
-  return /^[A-Za-z0-9+/]*={0,2}$/.test(data) ? data : undefined
+  if (data.length < 32 && data.startsWith("/") && !data.startsWith("/9j/")) return undefined
+  if (data.length < 4 || data.length % 4 !== 0) return undefined
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data) ? data : undefined
 }
 
-export function buildPromptBlocks(prompt: any): AcpContentBlock[] {
+function inferDataUrlMime(data: any): string {
+  const str = data instanceof URL ? data.href : typeof data === "string" ? data : ""
+  if (!/^data:/i.test(str)) return ""
+  const match = /^data:([^;,]+)(?:;[^,]*)*;base64,/is.exec(str)
+  return match?.[1]?.trim().toLowerCase() ?? ""
+}
+
+function detectPairedLocalPath(blocks: AcpContentBlock[], fileExists: (filePath: string) => boolean): string | undefined {
+  const prev = blocks[blocks.length - 1]
+  if (!prev || prev.type !== "text") return undefined
+  const match = /^Attached file:\s*(.+)$/.exec(prev.text)
+  const candidate = match?.[1]?.trim()
+  if (!candidate || !path.isAbsolute(candidate)) return undefined
+  return fileExists(candidate) ? candidate : undefined
+}
+
+function makeResourceLink(uri: string, name: string, mediaType: string): AcpContentBlock {
+  return {
+    type: "resource_link",
+    uri,
+    name,
+    ...(mediaType ? { mimeType: mediaType } : {}),
+  }
+}
+
+function fileAttachmentFallback(filename: string | undefined, mediaType: string): AcpContentBlock {
+  return { type: "text", text: `[Attached file: ${filename ?? (mediaType || "file")}]` }
+}
+
+function pushLocalOrUrlBlock(
+  blocks: AcpContentBlock[],
+  target: string,
+  filename: string | undefined,
+  mediaType: string,
+  readLocalFile: (filePath: string, maxBytes: number) => Uint8Array | undefined,
+): boolean {
+  const localPath = resolveLocalFilePath(target)
+  if (localPath) {
+    if (mediaType.startsWith("image/")) {
+      const bytes = readLocalFile(localPath, MAX_LOCAL_IMAGE_BYTES)
+      if (bytes) {
+        blocks.push({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: mediaType })
+        return true
+      }
+    }
+    const uri = /^file:\/\//i.test(target) ? target : pathToFileURL(localPath).href
+    blocks.push(makeResourceLink(uri, filename ?? path.win32.basename(localPath), mediaType))
+    return true
+  }
+  if (/^https?:\/\//i.test(target)) {
+    blocks.push(makeResourceLink(target, filename ?? target, mediaType))
+    return true
+  }
+  return false
+}
+
+function pushStagedOrFallback(
+  blocks: AcpContentBlock[],
+  bytes: Uint8Array,
+  filename: string | undefined,
+  mediaType: string,
+  options: BuildPromptBlocksOptions | undefined,
+): void {
+  const stagedPath = options?.stageFile?.(bytes, filename, mediaType)
+  if (stagedPath) {
+    blocks.push(
+      makeResourceLink(
+        pathToFileURL(stagedPath).href,
+        filename ?? path.win32.basename(stagedPath),
+        mediaType,
+      ),
+    )
+    return
+  }
+  blocks.push(fileAttachmentFallback(filename, mediaType))
+}
+
+function pushFilePartBlock(
+  blocks: AcpContentBlock[],
+  part: any,
+  options: BuildPromptBlocksOptions | undefined,
+  fileExists: (filePath: string) => boolean,
+  readLocalFile: (filePath: string, maxBytes: number) => Uint8Array | undefined,
+): void {
+  const rawMedia = String(part.mediaType ?? "").split(";")[0]?.trim().toLowerCase() ?? ""
+  const media = rawMedia || inferDataUrlMime(part.data)
+  const filename = typeof part.filename === "string" && part.filename.trim() ? part.filename.trim() : undefined
+  const pairedLocalPath = detectPairedLocalPath(blocks, fileExists)
+  const b64 = fileDataToBase64(part.data)
+
+  if (media.startsWith("image/") && b64) {
+    blocks.push({ type: "image", data: b64, mimeType: media })
+    return
+  }
+
+  if (b64) {
+    const bytes = part.data instanceof Uint8Array ? part.data : Buffer.from(b64, "base64")
+    if (isTextMimeType(media)) {
+      if (bytes.byteLength <= MAX_EMBEDDED_TEXT_BYTES || (!pairedLocalPath && !options?.stageFile)) {
+        if (pairedLocalPath) blocks.pop()
+        const uri = pairedLocalPath
+          ? pathToFileURL(pairedLocalPath).href
+          : `attachment:///${encodeURIComponent(sanitizeFilename(filename, media))}`
+        const textBytes =
+          bytes.byteLength > MAX_EMBEDDED_TEXT_BYTES ? bytes.subarray(0, MAX_EMBEDDED_TEXT_BYTES) : bytes
+        blocks.push({
+          type: "resource",
+          resource: { uri, mimeType: media, text: Buffer.from(textBytes).toString("utf8") },
+        })
+        return
+      }
+    }
+    if (pairedLocalPath) {
+      blocks.pop()
+      blocks.push(
+        makeResourceLink(
+          pathToFileURL(pairedLocalPath).href,
+          filename ?? path.win32.basename(pairedLocalPath),
+          media,
+        ),
+      )
+      return
+    }
+    pushStagedOrFallback(blocks, bytes, filename, media, options)
+    return
+  }
+
+  const url = extractUrlString(part.data)
+  if (url && pushLocalOrUrlBlock(blocks, url, filename, media, readLocalFile)) return
+  blocks.push(fileAttachmentFallback(filename, media))
+}
+
+function pushMediaRefBlock(
+  blocks: AcpContentBlock[],
+  ref: PendingMediaRef,
+  readLocalFile: (filePath: string, maxBytes: number) => Uint8Array | undefined,
+): void {
+  const mediaType = ref.mediaType?.split(";")[0]?.trim().toLowerCase() ?? ""
+  if (pushLocalOrUrlBlock(blocks, ref.id, ref.filename, mediaType, readLocalFile)) return
+  blocks.push({ type: "text", text: formatMediaRefFallback(ref) })
+}
+
+export function buildPromptBlocks(prompt: any, options?: BuildPromptBlocksOptions): AcpContentBlock[] {
+  const fileExists = options?.fileExists ?? defaultFileExists
+  const readLocalFile = options?.readLocalFile ?? defaultReadLocalFile
   const messages: any[] = Array.isArray(prompt) ? prompt.filter((m) => m && m.role !== "system") : []
   let lastUser = -1
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -169,14 +550,13 @@ export function buildPromptBlocks(prompt: any): AcpContentBlock[] {
       if (part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
         blocks.push({ type: "text", text: part.text })
       } else if (part.type === "file") {
-        const media = String(part.mediaType ?? "")
-        const b64 = fileDataToBase64(part.data)
-        if (media.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: media })
-        } else {
-          blocks.push({ type: "text", text: `[Attached file: ${part.filename ?? (media || "file")}]` })
-        }
+        pushFilePartBlock(blocks, part, options, fileExists, readLocalFile)
       }
+    }
+  }
+  if (options?.mediaRefs) {
+    for (const ref of options.mediaRefs) {
+      pushMediaRefBlock(blocks, ref, readLocalFile)
     }
   }
   if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." })
@@ -244,11 +624,17 @@ export class Bridge {
   ctx: any
   onCatalogChanged: CatalogChange
   sessions = new Map<string, SessionState>()
+  private readonly cancelDrainTimeoutMs: number
+  private readonly createProcess: (cwd: string) => BridgeAcpProcess
+  private readonly stageRootDir: string
 
-  constructor(ctx: any, fallbackCwd: string, onCatalogChanged: CatalogChange) {
+  constructor(ctx: any, fallbackCwd: string, onCatalogChanged: CatalogChange, options: BridgeOptions = {}) {
     this.ctx = ctx
     this.fallbackCwd = fallbackCwd
     this.onCatalogChanged = onCatalogChanged
+    this.cancelDrainTimeoutMs = options.cancelDrainTimeoutMs ?? DEFAULT_CANCEL_DRAIN_TIMEOUT_MS
+    this.createProcess = options.createProcess ?? ((cwd) => new AcpProcess({ cwd }))
+    this.stageRootDir = options.stageRootDir ?? path.join(os.tmpdir(), "opencode-antigravity-acp")
   }
 
   async loadCatalog(): Promise<boolean> {
@@ -294,10 +680,45 @@ export class Bridge {
   getOrCreate(sessionID: string): SessionState {
     let s = this.sessions.get(sessionID)
     if (!s) {
-      s = { sessionID, cwd: this.fallbackCwd }
+      s = {
+        sessionID,
+        cwd: this.fallbackCwd,
+        turnEpoch: 0,
+        setupTail: Promise.resolve(),
+        stagedSeq: 0,
+      }
       this.sessions.set(sessionID, s)
     }
     return s
+  }
+
+  recordPendingMediaRefs(sessionID: string, refs: PendingMediaRef[]): void {
+    if (!sessionID) return
+    const existing = this.sessions.get(sessionID)
+    if (!existing && refs.length === 0) return
+    const s = existing ?? this.getOrCreate(sessionID)
+    s.pendingMediaRefs = refs.length > 0 ? refs : undefined
+  }
+
+  private stageAttachment(
+    s: SessionState,
+    bytes: Uint8Array,
+    filename: string | undefined,
+    mediaType: string,
+  ): string | undefined {
+    try {
+      if (!s.stagedDir) {
+        fs.mkdirSync(this.stageRootDir, { recursive: true })
+        const safeSession = s.sessionID.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32) || "session"
+        s.stagedDir = fs.mkdtempSync(path.join(this.stageRootDir, `${safeSession}-`))
+      }
+      const targetName = `${++s.stagedSeq}-${sanitizeFilename(filename, mediaType)}`
+      const targetPath = path.join(s.stagedDir, targetName)
+      fs.writeFileSync(targetPath, bytes)
+      return targetPath
+    } catch {
+      return undefined
+    }
   }
 
   async resolveCwd(sessionID: string, headers: any): Promise<string> {
@@ -395,6 +816,7 @@ export class Bridge {
   }
 
   private handleUpdate(s: SessionState, turn: TurnState, params: any): void {
+    if (s.activeTurn !== turn) return
     const update = params?.update ?? params ?? {}
     const kind = String(update.sessionUpdate ?? update.session_update ?? "")
 
@@ -502,7 +924,7 @@ export class Bridge {
   private async handleServerRequest(
     s: SessionState,
     turn: TurnState,
-    proc: AcpProcess,
+    proc: BridgeAcpProcess,
     msg: any,
     agent: string,
   ): Promise<void> {
@@ -616,7 +1038,7 @@ export class Bridge {
 
   private async applyModelTarget(
     s: SessionState,
-    proc: AcpProcess,
+    proc: BridgeAcpProcess,
     acpSessionId: string,
     modelID: string,
     variant: string | undefined,
@@ -726,6 +1148,72 @@ export class Bridge {
     }
   }
 
+  private cancelActiveTurn(s: SessionState): TurnState | undefined {
+    const prev = s.activeTurn
+    if (!prev) return undefined
+    prev.abortController.abort()
+    for (const cancel of [...prev.permissionCancels]) {
+      try { cancel() } catch {}
+    }
+    prev.permissionCancels.clear()
+    if (s.acpSessionId && s.proc && !s.proc.isClosed) {
+      s.proc.notify("session/cancel", { sessionId: s.acpSessionId })
+    }
+    this.finalizeTurn(s, prev, { stopReason: "cancelled" })
+    return prev
+  }
+
+  private emitCancelled(): any {
+    return {
+      stream: new ReadableStream<any>({
+        start: (controller) => {
+          const meta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
+          controller.enqueue({ type: "stream-start", warnings: [] })
+          controller.enqueue({
+            type: "finish",
+            finishReason: finishReasonFor("cancelled"),
+            usage: buildUsage(undefined),
+            ...meta,
+          })
+          controller.close()
+        },
+      }),
+    }
+  }
+
+  private async drainTurnAndProcess(s: SessionState, prevTurn: TurnState | undefined): Promise<void> {
+    const timeoutMs = this.cancelDrainTimeoutMs
+    const deadline = Date.now() + timeoutMs
+    if (prevTurn) {
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          prevTurn.done,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    const remainingMs = Math.max(1, deadline - Date.now())
+    if (s.proc && !s.proc.isClosed) {
+      const idle = await s.proc.waitForIdle(remainingMs)
+      if (!idle && s.proc && !s.proc.isClosed) {
+        console.warn("[antigravity-acp] timed out waiting for cancelled turn to drain; recycling process", {
+          sessionID: s.sessionID,
+        })
+        const stuck = s.proc
+        s.proc = undefined
+        s.lastModelId = undefined
+        s.lastVariant = undefined
+        void stuck.dispose().catch(() => undefined)
+      }
+    }
+  }
+
   async doStream(modelID: string, options: any): Promise<any> {
     const headers: any = options?.headers ?? {}
     const sessionID = readHeader(headers, "x-opencode-session-id") ?? "__default__"
@@ -734,107 +1222,208 @@ export class Bridge {
     const s = this.getOrCreate(sessionID)
     s.activeModelId = modelID
 
-    if (this.disposed) {
-      return this.emitImmediate(sessionID, "Antigravity ACP plugin was reloaded. Send a new message to continue.", "plugin_reloaded")
-    }
-    if (Date.now() < (await this.readCooldown())) {
-      return this.emitImmediate(sessionID, "Antigravity quota cooldown is active. Try again shortly.", "quota_cooldown")
-    }
+    const epoch = ++s.turnEpoch
+    const initialPrevTurn = this.cancelActiveTurn(s)
 
-    s.cwd = await this.resolveCwd(sessionID, headers)
-    let proc = s.proc
-    try {
-      if (!proc || proc.isClosed) {
-        proc = new AcpProcess({ cwd: s.cwd })
-        await proc.initialize()
-        await proc.authenticate()
-        let resumed = false
-        const stored = await this.readStoredSessionId(sessionID)
-        if (stored) {
-          try {
-            const info = await proc.resumeSession(stored, s.cwd)
-            s.acpSessionId = String(info?.sessionId ?? stored)
-            resumed = true
-          } catch {
-            await this.clearStoredSessionId(sessionID)
-            s.acpSessionId = undefined
-          }
-        }
-        if (!resumed) {
-          const info = await proc.newSession(s.cwd)
-          s.acpSessionId = String(info?.sessionId ?? "")
-          await this.storeSessionId(sessionID, s.acpSessionId)
-        }
-        s.proc = proc
-      }
-    } catch (err) {
-      if (proc && !proc.isClosed) void proc.dispose().catch(() => undefined)
-      s.proc = undefined
-      s.acpSessionId = undefined
-      return this.emitImmediate(sessionID, `Antigravity ACP could not start: ${String((err as any)?.message ?? err)}`, "startup_error")
-    }
-
-    const activeProc = proc
-    const acpSessionId = s.acpSessionId
-    if (!acpSessionId) {
-      return this.emitImmediate(sessionID, "Antigravity ACP session was not created. Retry the turn.", "session_missing")
-    }
-
-    const turn: TurnState = {
-      seq: 0,
-      activeTools: new Map(),
-      permissionCancels: new Set(),
-      finished: false,
-      abortedOnQuota: false,
-    }
-    s.activeTurn = turn
-    activeProc.setActiveSession(acpSessionId)
-    activeProc.onUpdate = (params) => this.handleUpdate(s, turn, params)
-    activeProc.onServerRequest = (msg) => {
-      void this.handleServerRequest(s, turn, activeProc, msg, agent).catch((err) => {
-        console.error("[antigravity-acp] server request handler failed", err)
-        if (msg?.id !== undefined) {
-          activeProc.replyError(msg.id, -32603, "Internal permission handler error")
-        }
-      })
-    }
-    activeProc.onAbortRequest = () => {
-      for (const cancel of [...turn.permissionCancels]) {
-        try { cancel() } catch {}
-      }
-      turn.permissionCancels.clear()
-    }
-
-    const stream = new ReadableStream<any>({
-      start: (controller) => {
-        turn.controller = controller
-        controller.enqueue({ type: "stream-start", warnings: [] })
-      },
-      cancel: () => {
-        if (!turn.finished) {
-          activeProc.notify("session/cancel", { sessionId: acpSessionId })
-          this.finalizeTurn(s, turn, { stopReason: "cancelled" })
-        }
-      },
+    const prevSetup = s.setupTail
+    let releaseSetup!: () => void
+    s.setupTail = new Promise<void>((resolve) => {
+      releaseSetup = resolve
     })
 
-    void (async () => {
-      try {
-        await this.applyModelTarget(s, activeProc, acpSessionId, modelID, variant)
-        const result = await activeProc.prompt(acpSessionId, buildPromptBlocks(options?.prompt), options?.abortSignal)
-        this.finalizeTurn(s, turn, result)
-      } catch (err: any) {
-        if (isAbortError(err)) {
-          this.finalizeTurn(s, turn, { stopReason: "cancelled" })
-          return
-        }
-        if (QUOTA_PATTERN.test(String(err?.message ?? ""))) await this.tripCooldown(String(err?.message ?? ""))
-        this.emit(turn, { type: "error", error: err })
-        this.finalizeTurn(s, turn, { stopReason: "error" })
-      }
-    })()
+    try {
+      await prevSetup
 
-    return { stream }
+      if (this.disposed) {
+        return this.emitImmediate(
+          sessionID,
+          "Antigravity ACP plugin was reloaded. Send a new message to continue.",
+          "plugin_reloaded",
+        )
+      }
+      if (s.turnEpoch !== epoch || options?.abortSignal?.aborted) {
+        return this.emitCancelled()
+      }
+      if (Date.now() < (await this.readCooldown())) {
+        return this.emitImmediate(
+          sessionID,
+          "Antigravity quota cooldown is active. Try again shortly.",
+          "quota_cooldown",
+        )
+      }
+
+      const queuedPrevTurn = this.cancelActiveTurn(s)
+      await this.drainTurnAndProcess(s, queuedPrevTurn ?? initialPrevTurn)
+
+      if (this.disposed) {
+        return this.emitImmediate(
+          sessionID,
+          "Antigravity ACP plugin was reloaded. Send a new message to continue.",
+          "plugin_reloaded",
+        )
+      }
+      if (s.turnEpoch !== epoch || options?.abortSignal?.aborted) {
+        return this.emitCancelled()
+      }
+
+      s.cwd = await this.resolveCwd(sessionID, headers)
+      let proc = s.proc
+      try {
+        if (!proc || proc.isClosed) {
+          proc = this.createProcess(s.cwd)
+          await proc.initialize()
+          await proc.authenticate()
+          let resumed = false
+          const stored = s.acpSessionId ?? (await this.readStoredSessionId(sessionID))
+          if (stored) {
+            try {
+              const info = await proc.resumeSession(stored, s.cwd)
+              s.acpSessionId = String(info?.sessionId ?? stored)
+              resumed = true
+            } catch {
+              await this.clearStoredSessionId(sessionID)
+              s.acpSessionId = undefined
+            }
+          }
+          if (!resumed) {
+            const info = await proc.newSession(s.cwd)
+            s.acpSessionId = String(info?.sessionId ?? "")
+            await this.storeSessionId(sessionID, s.acpSessionId)
+          }
+          s.proc = proc
+        }
+      } catch (err) {
+        if (proc && !proc.isClosed) void proc.dispose().catch(() => undefined)
+        s.proc = undefined
+        s.acpSessionId = undefined
+        return this.emitImmediate(
+          sessionID,
+          `Antigravity ACP could not start: ${String((err as any)?.message ?? err)}`,
+          "startup_error",
+        )
+      }
+
+      const activeProc = proc
+      const acpSessionId = s.acpSessionId
+      if (!acpSessionId) {
+        return this.emitImmediate(
+          sessionID,
+          "Antigravity ACP session was not created. Retry the turn.",
+          "session_missing",
+        )
+      }
+
+      if (this.disposed) {
+        return this.emitImmediate(
+          sessionID,
+          "Antigravity ACP plugin was reloaded. Send a new message to continue.",
+          "plugin_reloaded",
+        )
+      }
+      if (s.turnEpoch !== epoch || options?.abortSignal?.aborted) {
+        return this.emitCancelled()
+      }
+
+      const abortController = new AbortController()
+      let resolveDone!: () => void
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve
+      })
+      const turn: TurnState = {
+        seq: 0,
+        activeTools: new Map(),
+        permissionCancels: new Set(),
+        finished: false,
+        abortedOnQuota: false,
+        abortController,
+        done,
+        resolveDone,
+      }
+
+      const onOuterAbort = () => {
+        if (!turn.finished) {
+          turn.abortController.abort()
+          if (s.acpSessionId && !activeProc.isClosed) {
+            activeProc.notify("session/cancel", { sessionId: s.acpSessionId })
+          }
+          this.finalizeTurn(s, turn, { stopReason: "cancelled" })
+        }
+      }
+      if (options?.abortSignal) {
+        options.abortSignal.addEventListener("abort", onOuterAbort, { once: true })
+      }
+
+      const mediaRefs = s.pendingMediaRefs
+      s.pendingMediaRefs = undefined
+
+      s.activeTurn = turn
+      activeProc.setActiveSession(acpSessionId)
+      activeProc.onUpdate = (params) => this.handleUpdate(s, turn, params)
+      activeProc.onServerRequest = (msg) => {
+        void this.handleServerRequest(s, turn, activeProc, msg, agent).catch((err) => {
+          console.error("[antigravity-acp] server request handler failed", err)
+          if (msg?.id !== undefined) {
+            activeProc.replyError(msg.id, -32603, "Internal permission handler error")
+          }
+        })
+      }
+      activeProc.onAbortRequest = () => {
+        for (const cancel of [...turn.permissionCancels]) {
+          try { cancel() } catch {}
+        }
+        turn.permissionCancels.clear()
+      }
+
+      const stream = new ReadableStream<any>({
+        start: (controller) => {
+          turn.controller = controller
+          controller.enqueue({ type: "stream-start", warnings: [] })
+        },
+        cancel: () => {
+          if (!turn.finished) {
+            turn.abortController.abort()
+            activeProc.notify("session/cancel", { sessionId: acpSessionId })
+            this.finalizeTurn(s, turn, { stopReason: "cancelled" })
+          }
+        },
+      })
+
+      void (async () => {
+        try {
+          await this.applyModelTarget(s, activeProc, acpSessionId, modelID, variant)
+          if (turn.finished || s.activeTurn !== turn || turn.abortController.signal.aborted) {
+            this.finalizeTurn(s, turn, { stopReason: "cancelled" })
+            return
+          }
+          const blocks = buildPromptBlocks(options?.prompt, {
+            stageFile: (bytes, filename, mediaType) =>
+              this.stageAttachment(s, bytes, filename, mediaType),
+            mediaRefs,
+          })
+          const result = await activeProc.prompt(acpSessionId, blocks, turn.abortController.signal)
+          this.finalizeTurn(s, turn, result)
+        } catch (err: any) {
+          if (isAbortError(err)) {
+            this.finalizeTurn(s, turn, { stopReason: "cancelled" })
+            return
+          }
+          if (QUOTA_PATTERN.test(String(err?.message ?? ""))) {
+            await this.tripCooldown(String(err?.message ?? ""))
+          }
+          this.emit(turn, { type: "error", error: err })
+          this.finalizeTurn(s, turn, { stopReason: "error" })
+        } finally {
+          if (options?.abortSignal) {
+            options.abortSignal.removeEventListener("abort", onOuterAbort)
+          }
+          turn.resolveDone()
+        }
+      })()
+
+      return { stream }
+    } finally {
+      releaseSetup()
+    }
   }
 
   handleEvent(evt: any): void {
@@ -848,22 +1437,38 @@ export class Bridge {
       return
     }
     if (s.activeTurn && (evt.type === "session.execution.interrupted" || evt.type === "session.execution.failed")) {
-      if (s.acpSessionId) s.proc?.notify("session/cancel", { sessionId: s.acpSessionId })
-      this.finalizeTurn(s, s.activeTurn, { stopReason: "cancelled" })
+      this.cancelActiveTurn(s)
     }
   }
 
   async disposeSession(s: SessionState): Promise<void> {
-    if (s.activeTurn) this.finalizeTurn(s, s.activeTurn, { stopReason: "cancelled" })
+    const prevTurn = this.cancelActiveTurn(s)
+    if (prevTurn) {
+      await Promise.race([
+        prevTurn.done,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 250)
+          t.unref?.()
+        }),
+      ])
+    }
     const proc = s.proc
     const sessionId = s.acpSessionId
+    const stagedDir = s.stagedDir
     s.proc = undefined
     s.acpSessionId = undefined
+    s.stagedDir = undefined
+    s.pendingMediaRefs = undefined
     if (proc) {
       try {
         if (sessionId) await proc.closeSession(sessionId)
       } catch {}
       await proc.dispose().catch(() => undefined)
+    }
+    if (stagedDir) {
+      try {
+        fs.rmSync(stagedDir, { recursive: true, force: true })
+      } catch {}
     }
     this.sessions.delete(s.sessionID)
   }

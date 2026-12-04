@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  AcpProcess,
   DEFAULT_CONTEXT_LIMIT,
   asNumber,
   buildAgySpawnEnv,
@@ -331,5 +332,127 @@ describe("isAbortError and asNumber", () => {
     assert.equal(asNumber(Number.NaN), undefined)
     assert.equal(asNumber(Number.POSITIVE_INFINITY), undefined)
     assert.equal(asNumber("42"), undefined)
+  })
+})
+
+describe("AcpProcess stdio transport and wire drain", () => {
+  const mockServerScript = [
+    'let buf = "";',
+    'let activePromptId = null;',
+    'const mode = process.env.ACP_TEST_MODE || "echo";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", (chunk) => {',
+    '  buf += chunk;',
+    '  let idx;',
+    '  while ((idx = buf.indexOf("\\n")) >= 0) {',
+    '    const line = buf.slice(0, idx).trim();',
+    '    buf = buf.slice(idx + 1);',
+    '    if (!line) continue;',
+    '    const msg = JSON.parse(line);',
+    '    if (msg.method === "session/prompt") {',
+    '      if (mode === "echo") {',
+    '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", bytes: line.length } }) + "\\n");',
+    '      } else {',
+    '        activePromptId = msg.id;',
+    '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "prompt_seen" } } }) + "\\n");',
+    '      }',
+    '    } else if (msg.method === "session/cancel") {',
+    '      if (mode === "delay_cancel" && activePromptId !== null) {',
+    '        const pid = activePromptId;',
+    '        activePromptId = null;',
+    '        setTimeout(() => {',
+    '          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } }) + "\\n");',
+    '        }, 45);',
+    '      }',
+    '    }',
+    '  }',
+    '});',
+  ].join("\n")
+
+  it("handles stdin backpressure on payloads larger than 64 KB without failing", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-backpressure-"))
+    const proc = new AcpProcess({
+      cwd: tmpDir,
+      binaryPath: process.execPath,
+      spawnArgs: ["-e", mockServerScript],
+    })
+    try {
+      const largeB64 = "QUJD".repeat(25_000) // 100,000 bytes > Node's 16 KB stdin highWaterMark
+      const result = await proc.prompt("sess_bp", [
+        { type: "text", text: "Inspect image" },
+        { type: "image", data: largeB64, mimeType: "image/png" },
+      ])
+      assert.equal(result.stopReason, "end_turn")
+      assert.ok(result.bytes > 100_000)
+      assert.equal(await proc.waitForIdle(200), true)
+    } finally {
+      await proc.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("tracks wire completion on aborted prompts and respects waitForIdle timeout", async () => {
+    const prevMode = process.env.ACP_TEST_MODE
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-drain-"))
+    try {
+      process.env.ACP_TEST_MODE = "delay_cancel"
+      const proc = new AcpProcess({
+        cwd: tmpDir,
+        binaryPath: process.execPath,
+        spawnArgs: ["-e", mockServerScript],
+      })
+      try {
+        let promptSeenResolve!: () => void
+        const promptSeen = new Promise<void>((resolve) => {
+          promptSeenResolve = resolve
+        })
+        proc.onUpdate = (params) => {
+          if (params?.update?.sessionUpdate === "prompt_seen") promptSeenResolve()
+        }
+
+        const ac = new AbortController()
+        const promptPromise = proc.prompt("sess_drain", [{ type: "text", text: "wait" }], ac.signal)
+        await promptSeen
+        ac.abort()
+        await assert.rejects(promptPromise, /aborted/i)
+
+        const startedAt = Date.now()
+        const idle = await proc.waitForIdle(1_000)
+        assert.equal(idle, true)
+        assert.ok(Date.now() - startedAt >= 20)
+        assert.equal(await proc.waitForIdle(50), true)
+      } finally {
+        await proc.dispose()
+      }
+
+      process.env.ACP_TEST_MODE = "ignore_cancel"
+      const stuckProc = new AcpProcess({
+        cwd: tmpDir,
+        binaryPath: process.execPath,
+        spawnArgs: ["-e", mockServerScript],
+      })
+      try {
+        let promptSeenResolve!: () => void
+        const promptSeen = new Promise<void>((resolve) => {
+          promptSeenResolve = resolve
+        })
+        stuckProc.onUpdate = (params) => {
+          if (params?.update?.sessionUpdate === "prompt_seen") promptSeenResolve()
+        }
+
+        const ac = new AbortController()
+        const promptPromise = stuckProc.prompt("sess_stuck", [{ type: "text", text: "wait" }], ac.signal)
+        await promptSeen
+        ac.abort()
+        await assert.rejects(promptPromise, /aborted/i)
+        assert.equal(await stuckProc.waitForIdle(60), false)
+      } finally {
+        await stuckProc.dispose()
+      }
+    } finally {
+      if (prevMode === undefined) delete process.env.ACP_TEST_MODE
+      else process.env.ACP_TEST_MODE = prevMode
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })
