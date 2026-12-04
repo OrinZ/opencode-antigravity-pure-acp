@@ -4,6 +4,14 @@
   "type": "module",
   "description": "Minimal Pure ACP provider plugin for OpenCode exposing unmodified Google Antigravity (agy acp) models with zero outer-harness injection",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OrinZ/opencode-antigravity-pure-acp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OrinZ/opencode-antigravity-pure-acp/issues"
+  },
+  "homepage": "https://github.com/OrinZ/opencode-antigravity-pure-acp#readme",
   "keywords": [
     "opencode",
     "opencode-plugin",
@@ -22,7 +30,8 @@
   "files": [
     "src",
     "LICENSE",
-    "README.md"
+    "README.md",
+    "SECURITY.md"
   ],
   "scripts": {
     "test": "node scripts/test.mjs",

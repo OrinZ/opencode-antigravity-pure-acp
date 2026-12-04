@@ -45,7 +45,7 @@ OpenCode V2 loads directory plugins natively from `.ts` exports with no build st
 
 1. Clone this repository to a workspace directory (outside `~/.config/opencode/plugins/` so it isn't scanned twice):
    ```sh
-   git clone https://github.com/<your-username>/opencode-antigravity-pure-acp.git
+   git clone https://github.com/OrinZ/opencode-antigravity-pure-acp.git
    ```
 2. Add the cloned directory path to `"plugins"` in `~/.config/opencode/opencode.jsonc` (legacy `"plugin"` also works):
    ```jsonc
@@ -102,6 +102,10 @@ Current audited backlog items tracked for incremental improvement:
 
 1. Remove the plugin path entry from `~/.config/opencode/opencode.jsonc`.
 2. Delete the local plugin copy directory (if using `~/.config/opencode/local-plugins/antigravity-acp`).
+
+## Security
+
+Report vulnerabilities privately through GitHub's private vulnerability reporting; see [SECURITY.md](./SECURITY.md). Do not open a public issue for a security problem.
 
 ## License
 
