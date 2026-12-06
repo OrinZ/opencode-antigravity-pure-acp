@@ -154,11 +154,11 @@ describe("buildModelCatalog", () => {
       name: "Model Beta",
       family: "model-beta",
       defaultAcpModelId: "model-beta",
-      variants: [{ id: "default", acpModelId: "model-beta" }],
+      variants: [],
     })
   })
 
-  it("provides default variant when configOption has no matching availableModels", () => {
+  it("omits variants when configOption has no matching availableModels", () => {
     const catalog = buildModelCatalog({
       configOptions: [{ id: "model", options: [{ value: "orphan-model", name: "Orphan" }] }],
       models: { availableModels: [] },
@@ -170,7 +170,7 @@ describe("buildModelCatalog", () => {
         name: "Orphan",
         family: "orphan-model",
         defaultAcpModelId: "orphan-model",
-        variants: [{ id: "default", acpModelId: "orphan-model" }],
+        variants: [],
       },
     ])
   })
@@ -202,21 +202,53 @@ describe("buildModelCatalog", () => {
         name: "Orchestrator (Neon)",
         family: "gemini-pro-orchestrator-neon",
         defaultAcpModelId: "gemini-pro-orchestrator-neon",
-        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator-neon" }],
+        variants: [],
       },
       {
         id: "gemini-pro-orchestrator",
         name: "Orchestrator (Carbon)",
         family: "gemini-pro-orchestrator",
         defaultAcpModelId: "gemini-pro-orchestrator",
-        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator" }],
+        variants: [],
       },
       {
         id: "gemini-pro-orchestrator-argon",
         name: "Orchestrator (Argon)",
         family: "gemini-pro-orchestrator-argon",
         defaultAcpModelId: "gemini-pro-orchestrator-argon",
-        variants: [{ id: "default", acpModelId: "gemini-pro-orchestrator-argon" }],
+        variants: [],
+      },
+    ])
+  })
+
+  it("drops bare base IDs and explicit default suffixes when thinking variants exist", () => {
+    const catalog = buildModelCatalog({
+      configOptions: [
+        {
+          id: "model",
+          options: [{ value: "model-gamma", name: "Model Gamma" }],
+        },
+      ],
+      models: {
+        availableModels: [
+          { modelId: "model-gamma", name: "Model Gamma" },
+          { modelId: "model-gamma-default", name: "Model Gamma (Default)" },
+          { modelId: "model-gamma-high", name: "Model Gamma (High)" },
+          { modelId: "model-gamma-low", name: "Model Gamma (Low)" },
+        ],
+      },
+    })
+
+    assert.deepEqual(catalog, [
+      {
+        id: "model-gamma",
+        name: "Model Gamma",
+        family: "model-gamma",
+        defaultAcpModelId: "model-gamma-high",
+        variants: [
+          { id: "low", acpModelId: "model-gamma-low" },
+          { id: "high", acpModelId: "model-gamma-high" },
+        ],
       },
     ])
   })

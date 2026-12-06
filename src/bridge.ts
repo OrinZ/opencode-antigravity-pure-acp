@@ -617,6 +617,20 @@ export function toolResultText(update: any, fallbackText?: string): any {
   return { status: String(update?.status ?? "completed") }
 }
 
+export function resolveModelTarget(
+  model: AcpDiscoveredModel,
+  variant?: string,
+): { acpModelId: string; thoughtLevel?: string } {
+  const chosen =
+    (variant ? model.variants.find((v) => v.id === variant) : undefined) ??
+    model.variants.find((v) => v.acpModelId === model.defaultAcpModelId) ??
+    model.variants.find((v) => v.id === "high") ??
+    model.variants[0]
+  const acpModelId = chosen?.acpModelId ?? model.defaultAcpModelId
+  const thoughtLevel = chosen?.id && chosen.id.toLowerCase() !== "default" ? chosen.id : undefined
+  return { acpModelId, thoughtLevel }
+}
+
 export class Bridge {
   catalog: AcpDiscoveredModel[] = fallbackCatalog()
   disposed = false
@@ -641,8 +655,20 @@ export class Bridge {
     try {
       const cached = await this.ctx.storage.get(CATALOG_KEY)
       if (cached && Array.isArray(cached.models) && cached.models.length > 0) {
-        this.catalog = cached.models
-        const hasAllLimits = cached.models.every(
+        let strippedDefault = false
+        this.catalog = cached.models.map((m: any) => {
+          const rawVariants = Array.isArray(m?.variants) ? m.variants : []
+          const variants = rawVariants.filter((v: any) => String(v?.id ?? "").toLowerCase() !== "default")
+          if (variants.length !== rawVariants.length) strippedDefault = true
+          return { ...m, variants }
+        })
+        if (strippedDefault) {
+          const updatedAt = typeof cached.updatedAt === "number" ? cached.updatedAt : Date.now()
+          void Promise.resolve(
+            this.ctx?.storage?.set?.(CATALOG_KEY, { version: 2, updatedAt, models: this.catalog }),
+          ).catch(() => undefined)
+        }
+        const hasAllLimits = this.catalog.every(
           (m: any) => typeof m?.contextLimit === "number" && Number.isFinite(m.contextLimit) && m.contextLimit > 0,
         )
         if (!hasAllLimits) return true
@@ -1045,27 +1071,24 @@ export class Bridge {
   ): Promise<void> {
     const model = this.catalog.find((m) => m.id === modelID) ?? this.catalog[0]
     if (!model) return
-    const chosen = variant
-      ? model.variants.find((v) => v.id === variant) ?? model.variants.find((v) => v.id === "high") ?? model.variants[0]
-      : model.variants.find((v) => v.id === "high") ?? model.variants[0]
-    const acpModelId = chosen?.acpModelId ?? model.defaultAcpModelId
+    const { acpModelId, thoughtLevel } = resolveModelTarget(model, variant)
 
     if (s.lastModelId !== acpModelId) {
       try {
         await proc.setModel(acpSessionId, acpModelId)
       } catch {
         await proc.setConfigOption(acpSessionId, "model", model.id).catch(() => undefined)
-        if (chosen?.id && chosen.id !== "default") {
-          await proc.setConfigOption(acpSessionId, "thought_level", chosen.id).catch(() => undefined)
+        if (thoughtLevel) {
+          await proc.setConfigOption(acpSessionId, "thought_level", thoughtLevel).catch(() => undefined)
         }
       }
       s.lastModelId = acpModelId
     }
 
-    if (variant && s.lastVariant !== variant) {
+    if (variant && thoughtLevel === variant && s.lastVariant !== variant) {
       await proc.setConfigOption(acpSessionId, "thought_level", variant).catch(() => undefined)
     }
-    s.lastVariant = variant ?? ""
+    s.lastVariant = thoughtLevel ?? ""
   }
 
   private finalizeTurn(s: SessionState, turn: TurnState, result: any, notice?: string): void {

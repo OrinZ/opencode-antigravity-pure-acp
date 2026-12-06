@@ -24,7 +24,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: st
       input: ["text", "image", "pdf"],
       output: ["text"],
     },
-    variants: m.variants.map((v) => ({ id: v.id })),
+    variants: m.variants.filter((v) => v.id !== "default").map((v) => ({ id: v.id })),
     time: { released: 0 },
     cost: [],
     status: "active",

@@ -537,19 +537,21 @@ export function buildModelCatalog(sessionInfo: any): AcpDiscoveredModel[] {
       )
       if (belongsToLongerBase) continue
       const suffix = id === base ? "" : id.slice(base.length + 1)
-      variants.push({ id: suffix || "default", acpModelId: id })
+      if (!suffix || suffix.toLowerCase() === "default") continue
+      variants.push({ id: suffix, acpModelId: id })
     }
     variants.sort((a, b) => {
-      const order = ["low", "medium", "high", "xhigh", "max", "default"]
-      return order.indexOf(a.id) - order.indexOf(b.id)
+      const order = ["low", "medium", "high", "xhigh", "max"]
+      const ai = order.indexOf(a.id)
+      const bi = order.indexOf(b.id)
+      return (ai >= 0 ? ai : order.length) - (bi >= 0 ? bi : order.length)
     })
     const optionEntry = (modelOption?.options ?? []).find((o: any) => o?.value === base)
     const optionLabel = optionEntry?.name
-    const resolvedVariants = variants.length > 0 ? variants : [{ id: "default", acpModelId: base }]
     const defaultAcpModelId =
-      resolvedVariants.find((v) => v.id === "high")?.acpModelId ??
-      resolvedVariants.find((v) => v.id === "medium")?.acpModelId ??
-      resolvedVariants[0]?.acpModelId ??
+      variants.find((v) => v.id === "high")?.acpModelId ??
+      variants.find((v) => v.id === "medium")?.acpModelId ??
+      variants[0]?.acpModelId ??
       base
     const rawLimit =
       extractRawContextLimit(optionEntry) ??
@@ -560,7 +562,7 @@ export function buildModelCatalog(sessionInfo: any): AcpDiscoveredModel[] {
       name: String(optionLabel ?? known.get(base)?.name ?? base),
       family: base,
       defaultAcpModelId,
-      variants: resolvedVariants,
+      variants,
       ...(rawLimit !== undefined ? { contextLimit: rawLimit } : {}),
     })
   }

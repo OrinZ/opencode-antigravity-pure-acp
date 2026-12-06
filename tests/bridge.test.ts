@@ -15,6 +15,7 @@ import {
   isTextMimeType,
   readHeader,
   resolveLocalFilePath,
+  resolveModelTarget,
   sanitizeContextMessages,
   toolResultText,
   type BridgeAcpProcess,
@@ -280,6 +281,9 @@ describe("Bridge catalog limits and caching", () => {
       models: [{ id: "m1", name: "M1", family: "m1", defaultAcpModelId: "m1", variants: [{ id: "default", acpModelId: "m1" }] }],
     })
     assert.equal(await bridge.loadCatalog(), true)
+    assert.deepEqual(bridge.catalog[0]?.variants, [])
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(store.get("antigravity-acp:model-catalog:v2")?.models?.[0]?.variants, [])
 
     store.set("antigravity-acp:model-catalog:v2", {
       version: 2,
@@ -296,6 +300,10 @@ describe("Bridge catalog limits and caching", () => {
       ],
     })
     assert.equal(await bridge.loadCatalog(), false)
+    assert.deepEqual(bridge.catalog[0]?.variants, [])
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(store.get("antigravity-acp:model-catalog:v2")?.models?.[0]?.variants, [])
+    assert.equal(store.get("antigravity-acp:model-catalog:v2")?.models?.[0]?.contextLimit, 1_000_000)
   })
 })
 
@@ -661,6 +669,43 @@ async function readAllChunks(stream: ReadableStream<any>): Promise<any[]> {
   return chunks
 }
 
+function createMockAcpProcess<T extends Record<string, any> = Record<string, never>>(
+  overrides: Partial<BridgeAcpProcess> | ((proc: BridgeAcpProcess) => Partial<BridgeAcpProcess> & T) = {},
+): BridgeAcpProcess & T {
+  let closed = false
+  const proc: BridgeAcpProcess = {
+    get isClosed() {
+      return closed
+    },
+    initialize: async () => ({}),
+    authenticate: async () => ({}),
+    newSession: async () => ({ sessionId: "acp_1" }),
+    resumeSession: async (id) => ({ sessionId: id }),
+    setModel: async () => ({}),
+    setConfigOption: async () => ({}),
+    prompt: async () => ({ stopReason: "end_turn" }),
+    closeSession: async () => undefined,
+    notify: () => undefined,
+    replyResult: () => undefined,
+    replyError: () => undefined,
+    setActiveSession: () => undefined,
+    waitForIdle: async () => true,
+    dispose: async () => {
+      closed = true
+    },
+  }
+  const extra = typeof overrides === "function" ? overrides(proc) : overrides
+  const customDispose = extra.dispose
+  Object.assign(proc, extra)
+  if (customDispose) {
+    proc.dispose = async () => {
+      closed = true
+      await customDispose()
+    }
+  }
+  return proc as BridgeAcpProcess & T
+}
+
 describe("Bridge turn serialization and attachment lifecycle", () => {
   it("cancels and drains in-flight turns before starting the next session/prompt", async () => {
     const storage = createTestStorage()
@@ -681,28 +726,15 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
       {
         cancelDrainTimeoutMs: 500,
         createProcess: () => {
-          let closed = false
           let wireIdle = true
           let resolveWireIdle: (() => void) | undefined
           let promptCount = 0
-          const proc: BridgeAcpProcess & {
-            prompts: any[]
-            cancels: number
-          } = {
+          const proc = createMockAcpProcess<{ prompts: any[]; cancels: number }>((p) => ({
             prompts: [],
             cancels: 0,
-            get isClosed() {
-              return closed
-            },
-            initialize: async () => ({}),
-            authenticate: async () => ({}),
-            newSession: async () => ({ sessionId: "acp_1" }),
-            resumeSession: async (id) => ({ sessionId: id }),
-            setModel: async () => ({}),
-            setConfigOption: async () => ({}),
             prompt: (sessionId, prompt, signal) => {
               const idx = ++promptCount
-              proc.prompts.push({ sessionId, prompt })
+              ;(p as any).prompts.push({ sessionId, prompt })
               inflightPrompts++
               maxConcurrentPrompts = Math.max(maxConcurrentPrompts, inflightPrompts)
               wireIdle = false
@@ -713,7 +745,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
                     err.name = "AbortError"
                     reject(err)
                     setTimeout(() => {
-                      proc.onUpdate?.({
+                      p.onUpdate?.({
                         update: { sessionUpdate: "agent_message_chunk", content: { text: "STALE_TURN_1" } },
                       })
                       inflightPrompts--
@@ -726,7 +758,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
                   else signal?.addEventListener("abort", onAbort, { once: true })
                 } else {
                   setTimeout(() => {
-                    proc.onUpdate?.({
+                    p.onUpdate?.({
                       update: { sessionUpdate: "agent_message_chunk", content: { text: "FRESH_TURN_2" } },
                     })
                     inflightPrompts--
@@ -737,13 +769,9 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
                 }
               })
             },
-            closeSession: async () => undefined,
             notify: (method) => {
-              if (method === "session/cancel") proc.cancels++
+              if (method === "session/cancel") (p as any).cancels++
             },
-            replyResult: () => undefined,
-            replyError: () => undefined,
-            setActiveSession: () => undefined,
             waitForIdle: async (timeoutMs = 500) => {
               if (wireIdle) return true
               return await new Promise<boolean>((resolve) => {
@@ -754,10 +782,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
                 }
               })
             },
-            dispose: async () => {
-              closed = true
-            },
-          }
+          }))
           procs.push(proc)
           return proc
         },
@@ -814,20 +839,12 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
         cancelDrainTimeoutMs: 300,
         createProcess: () => {
           spawnCount++
-          let closed = false
-          const proc: BridgeAcpProcess = {
-            get isClosed() {
-              return closed
-            },
+          return createMockAcpProcess((proc) => ({
             initialize: () =>
               new Promise((resolve) => {
                 releaseInit = () => resolve({})
               }),
-            authenticate: async () => ({}),
             newSession: async () => ({ sessionId: "acp_cold" }),
-            resumeSession: async (id) => ({ sessionId: id }),
-            setModel: async () => ({}),
-            setConfigOption: async () => ({}),
             prompt: async (_sid, blocks) => {
               const firstText = blocks.find((b) => b.type === "text")
               promptsSent.push(firstText && firstText.type === "text" ? firstText.text : "")
@@ -836,17 +853,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
               })
               return { stopReason: "end_turn" }
             },
-            closeSession: async () => undefined,
-            notify: () => undefined,
-            replyResult: () => undefined,
-            replyError: () => undefined,
-            setActiveSession: () => undefined,
-            waitForIdle: async () => true,
-            dispose: async () => {
-              closed = true
-            },
-          }
-          return proc
+          }))
         },
       },
     )
@@ -904,13 +911,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
         cancelDrainTimeoutMs: 40,
         createProcess: () => {
           const myIndex = ++procIndex
-          let closed = false
-          const proc: BridgeAcpProcess = {
-            get isClosed() {
-              return closed
-            },
-            initialize: async () => ({}),
-            authenticate: async () => ({}),
+          return createMockAcpProcess((proc) => ({
             newSession: async () => {
               events.push(`p${myIndex}:new`)
               return { sessionId: "acp_sticky" }
@@ -919,8 +920,6 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
               events.push(`p${myIndex}:resume:${id}`)
               return { sessionId: id }
             },
-            setModel: async () => ({}),
-            setConfigOption: async () => ({}),
             prompt: async (_sid, _blocks, signal) => {
               events.push(`p${myIndex}:prompt`)
               if (myIndex === 1) {
@@ -937,18 +936,11 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
               })
               return { stopReason: "end_turn" }
             },
-            closeSession: async () => undefined,
-            notify: () => undefined,
-            replyResult: () => undefined,
-            replyError: () => undefined,
-            setActiveSession: () => undefined,
             waitForIdle: async () => myIndex !== 1,
             dispose: async () => {
               events.push(`p${myIndex}:dispose`)
-              closed = true
             },
-          }
-          return proc
+          }))
         },
       },
     )
@@ -999,18 +991,9 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
       () => undefined,
       {
         stageRootDir: tmpRoot,
-        createProcess: () => {
-          let closed = false
-          const proc: BridgeAcpProcess = {
-            get isClosed() {
-              return closed
-            },
-            initialize: async () => ({}),
-            authenticate: async () => ({}),
+        createProcess: () =>
+          createMockAcpProcess({
             newSession: async () => ({ sessionId: "acp_pdf" }),
-            resumeSession: async (id) => ({ sessionId: id }),
-            setModel: async () => ({}),
-            setConfigOption: async () => ({}),
             prompt: async (_sid, blocks) => {
               capturedBlocks.push(...blocks)
               const link = blocks.find((b) => b.type === "resource_link")
@@ -1019,18 +1002,7 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
               }
               return { stopReason: "end_turn" }
             },
-            closeSession: async () => undefined,
-            notify: () => undefined,
-            replyResult: () => undefined,
-            replyError: () => undefined,
-            setActiveSession: () => undefined,
-            waitForIdle: async () => true,
-            dispose: async () => {
-              closed = true
-            },
-          }
-          return proc
-        },
+          }),
       },
     )
 
@@ -1061,6 +1033,76 @@ describe("Bridge turn serialization and attachment lifecycle", () => {
       assert.equal(fs.existsSync(stagedDir), false)
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("resolves model targets and skips thought_level config calls when a model has no variants", async () => {
+    const fixedModel = {
+      id: "model-fixed",
+      name: "Fixed Model",
+      family: "model-fixed",
+      defaultAcpModelId: "model-fixed",
+      variants: [],
+    }
+    const tieredModel = {
+      id: "model-tiered",
+      name: "Tiered Model",
+      family: "model-tiered",
+      defaultAcpModelId: "model-tiered-high",
+      variants: [
+        { id: "low", acpModelId: "model-tiered-low" },
+        { id: "high", acpModelId: "model-tiered-high" },
+      ],
+    }
+
+    assert.deepEqual(resolveModelTarget(fixedModel, "default"), { acpModelId: "model-fixed", thoughtLevel: undefined })
+    assert.deepEqual(resolveModelTarget(fixedModel, "high"), { acpModelId: "model-fixed", thoughtLevel: undefined })
+    assert.deepEqual(resolveModelTarget(tieredModel, "default"), { acpModelId: "model-tiered-high", thoughtLevel: "high" })
+    assert.deepEqual(resolveModelTarget(tieredModel, "low"), { acpModelId: "model-tiered-low", thoughtLevel: "low" })
+
+    const setModelCalls: Array<[string, string]> = []
+    const setConfigCalls: Array<[string, string, string]> = []
+    const bridge = new Bridge(
+      { storage: createTestStorage(), session: { get: async () => ({ location: { directory: process.cwd() } }) } },
+      process.cwd(),
+      () => undefined,
+      {
+        createProcess: () =>
+          createMockAcpProcess({
+            newSession: async () => ({ sessionId: "acp_var" }),
+            setModel: async (sid, modelId) => {
+              setModelCalls.push([sid, modelId])
+              return {}
+            },
+            setConfigOption: async (sid, configId, value) => {
+              setConfigCalls.push([sid, configId, value])
+              return {}
+            },
+          }),
+      },
+    )
+    bridge.catalog = [fixedModel, tieredModel]
+
+    try {
+      for (const [modelId, variant] of [
+        ["model-fixed", "default"],
+        ["model-fixed", "high"],
+        ["model-tiered", "low"],
+      ]) {
+        const res = await bridge.doStream(modelId, {
+          headers: { "x-opencode-session-id": "ses_var", "x-opencode-variant": variant },
+          prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+        })
+        await readAllChunks(res.stream)
+      }
+
+      assert.deepEqual(setModelCalls, [
+        ["acp_var", "model-fixed"],
+        ["acp_var", "model-tiered-low"],
+      ])
+      assert.deepEqual(setConfigCalls, [["acp_var", "thought_level", "low"]])
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })
