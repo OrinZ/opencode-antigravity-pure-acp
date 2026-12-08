@@ -418,6 +418,10 @@ export class AcpProcess {
     return this.request("session/set_model", { sessionId, modelId }, 10_000)
   }
 
+  setMode(sessionId: string, modeId: string): Promise<any> {
+    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+  }
+
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {
     return this.request("session/set_config_option", { sessionId, configId, value }, 10_000)
   }

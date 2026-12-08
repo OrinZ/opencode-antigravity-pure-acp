@@ -83,18 +83,6 @@ export default Plugin.define({
       fileURLToPath(new URL("../assets/antigravity.svg", import.meta.url)),
     )
 
-    await ctx.agent.transform((editor: any) => {
-      for (const agent of editor.list()) {
-        editor.update(agent.id, (info: any) => {
-          info.permissions.push({
-            action: "antigravity.*",
-            resource: "*",
-            effect: "ask",
-          })
-        })
-      }
-    })
-
     ctx.aisdk.hook(
       "sdk",
       (input: any) => {

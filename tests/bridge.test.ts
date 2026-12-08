@@ -682,6 +682,7 @@ function createMockAcpProcess<T extends Record<string, any> = Record<string, nev
     newSession: async () => ({ sessionId: "acp_1" }),
     resumeSession: async (id) => ({ sessionId: id }),
     setModel: async () => ({}),
+    setMode: async () => ({}),
     setConfigOption: async () => ({}),
     prompt: async () => ({ stopReason: "end_turn" }),
     closeSession: async () => undefined,
@@ -1138,5 +1139,366 @@ describe("extractToolContentText and toolResultText", () => {
       count: 2,
     })
     assert.deepEqual(toolResultText({ status: "cancelled" }), { status: "cancelled" })
+  })
+})
+
+describe("Bridge permissions and Plan agent mode", () => {
+  it("routes requests to native OpenCode actions, enforces sequential external_directory gating, and handles Tool.Error denials quietly", async () => {
+    const cwd = "C:\\Users\\test\\repo-perm-test"
+    const externalFile = "C:\\Users\\test\\outside-perm-test\\secret.txt"
+    const externalGlob = "C:/Users/test/outside-perm-test/*"
+    const assertCalls: any[] = []
+    const replies: Array<{ id: string | number; result: any }> = []
+    const loggedErrors: any[] = []
+    const origConsoleError = console.error
+    console.error = (...args: any[]) => {
+      loggedErrors.push(args)
+    }
+
+    const bridge = new Bridge(
+      {
+        storage: createTestStorage(),
+        agent: {
+          get: async ({ agentID }: any) => ({
+            data: {
+              id: agentID,
+              permissions:
+                agentID === "plan"
+                  ? [{ action: "edit", resource: "*", effect: "deny" }]
+                  : [
+                      { action: "*", resource: "*", effect: "allow" },
+                      { action: "shell", resource: "rm *", effect: "deny" },
+                    ],
+            },
+          }),
+        },
+        session: {
+          get: async () => ({ location: { directory: cwd } }),
+        },
+        permission: {
+          assert: async (input: any) => {
+            assertCalls.push(input)
+            if (input.action === "external_directory" && input.resources.includes(externalGlob)) {
+              const inner = new Error("Use workspace files only") as any
+              inner._tag = "Permission.CorrectedError"
+              const wrapped = new Error("Use workspace files only") as any
+              wrapped.name = "Tool.Error"
+              wrapped.error = inner
+              throw wrapped
+            }
+          },
+        },
+      },
+      cwd,
+      () => undefined,
+      {
+        createProcess: () =>
+          createMockAcpProcess((proc) => ({
+            newSession: async () => ({ sessionId: "acp_perm", modes: { currentModeId: "default" } }),
+            replyResult: (id, result) => {
+              replies.push({ id, result })
+            },
+            prompt: async () => {
+              const options = [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ]
+              proc.onServerRequest?.({
+                id: 1,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "execute",
+                    name: "run_command",
+                    title: "git status --short",
+                    rawInput: { CommandLine: "git status --short" },
+                  },
+                  options,
+                },
+              })
+              proc.onServerRequest?.({
+                id: 2,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "edit",
+                    name: "write_file",
+                    title: "File src/app.ts",
+                    locations: [{ path: "/C:/Users/test/repo-perm-test/src/app.ts" }],
+                  },
+                  options,
+                },
+              })
+              proc.onServerRequest?.({
+                id: 3,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "execute",
+                    name: "run_command",
+                    title: "rm -rf dist",
+                    rawInput: { CommandLine: "rm -rf dist" },
+                  },
+                  options,
+                },
+              })
+              // Opaque shell command while live agent rules include `shell: rm *: deny` -> immediate deny without prompting.
+              proc.onServerRequest?.({
+                id: 4,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "execute",
+                    name: "run_command",
+                    title: "git status $(whoami)",
+                    rawInput: { CommandLine: "git status $(whoami)" },
+                  },
+                  options,
+                },
+              })
+              // External edit rejected on external_directory with Tool.Error(CorrectedError) -> short-circuits edit and logs no error.
+              proc.onServerRequest?.({
+                id: 5,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "edit",
+                    name: "write_file",
+                    title: "External edit",
+                    locations: [{ path: externalFile }],
+                  },
+                  options,
+                },
+              })
+              // Delete maps to edit without save.
+              proc.onServerRequest?.({
+                id: 6,
+                method: "session/request_permission",
+                params: {
+                  toolCall: {
+                    kind: "delete",
+                    name: "delete_file",
+                    title: "Delete file",
+                    locations: [{ path: "/C:/Users/test/repo-perm-test/tmp.txt" }],
+                  },
+                  options,
+                },
+              })
+              await new Promise((r) => setTimeout(r, 30))
+              return { stopReason: "end_turn" }
+            },
+          })),
+      },
+    )
+
+    try {
+      const res = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_perm", "x-opencode-agent": "build" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "test permissions" }] }],
+      })
+      await readAllChunks(res.stream)
+
+      assert.equal(assertCalls.length, 5)
+      assert.equal(assertCalls[0].action, "shell")
+      assert.deepEqual(assertCalls[0].resources, ["git status --short"])
+      assert.deepEqual(assertCalls[0].save, ["git status *"])
+
+      assert.equal(assertCalls[1].action, "edit")
+      assert.deepEqual(assertCalls[1].resources, ["src/app.ts"])
+      assert.deepEqual(assertCalls[1].save, ["*"])
+
+      assert.equal(assertCalls[2].action, "shell")
+      assert.deepEqual(assertCalls[2].resources, ["rm -rf dist"])
+      assert.equal("save" in assertCalls[2], false)
+
+      assert.equal(assertCalls[3].action, "external_directory")
+      assert.deepEqual(assertCalls[3].resources, [externalGlob])
+
+      assert.equal(assertCalls[4].action, "edit")
+      assert.deepEqual(assertCalls[4].resources, ["tmp.txt"])
+      assert.equal("save" in assertCalls[4], false)
+
+      assert.deepEqual(replies, [
+        { id: 1, result: { outcome: { outcome: "selected", optionId: "allow" } } },
+        { id: 2, result: { outcome: { outcome: "selected", optionId: "allow" } } },
+        { id: 3, result: { outcome: { outcome: "selected", optionId: "allow" } } },
+        { id: 4, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+        { id: 5, result: { outcome: { outcome: "selected", optionId: "deny" } } },
+        { id: 6, result: { outcome: { outcome: "selected", optionId: "allow" } } },
+      ])
+      assert.equal(loggedErrors.length, 0)
+    } finally {
+      console.error = origConsoleError
+      await bridge.disposeAll()
+    }
+  })
+
+  it("enforces default mode when newSession omits currentModeId, blocks switch_mode in plan, and syncs across mode drift and process recycles", async () => {
+    const storage = createTestStorage()
+    const setModeCalls: Array<[number, string, string]> = []
+    const setConfigCalls: Array<[number, string, string, string]> = []
+    const assertCalls: any[] = []
+    const planReplies: any[] = []
+    let procIndex = 0
+    let failSetModeOnce = true
+
+    const bridge = new Bridge(
+      {
+        storage,
+        session: {
+          get: async () => ({ location: { directory: process.cwd() } }),
+        },
+        permission: {
+          assert: async (input: any) => {
+            assertCalls.push(input)
+          },
+        },
+      },
+      process.cwd(),
+      () => undefined,
+      {
+        cancelDrainTimeoutMs: 40,
+        createProcess: () => {
+          const myProc = ++procIndex
+          return createMockAcpProcess((proc) => ({
+            // Intentionally omit `modes` on proc 1 to verify we never assume "default".
+            newSession: async () => ({ sessionId: "acp_mode_1" }),
+            resumeSession: async (id) => ({ sessionId: id, modes: { currentModeId: "default" } }),
+            setMode: async (sid, modeId) => {
+              setModeCalls.push([myProc, sid, modeId])
+              if (failSetModeOnce) {
+                failSetModeOnce = false
+                throw new Error("set_mode unsupported")
+              }
+              return {}
+            },
+            setConfigOption: async (sid, configId, value) => {
+              setConfigCalls.push([myProc, sid, configId, value])
+              return {}
+            },
+            replyResult: (id, result) => {
+              planReplies.push({ id, result })
+            },
+            prompt: async (_sid, blocks, signal) => {
+              const firstText = blocks.find((b) => b.type === "text")
+              const text = firstText && firstText.type === "text" ? firstText.text : ""
+              if (text === "switch-in-plan") {
+                proc.onServerRequest?.({
+                  id: 99,
+                  method: "session/request_permission",
+                  params: {
+                    toolCall: { kind: "switch_mode", title: "Exit plan mode", rawInput: { mode: "default" } },
+                    options: [
+                      { optionId: "allow", name: "Allow", kind: "allow_once" },
+                      { optionId: "deny", name: "Deny", kind: "reject_once" },
+                    ],
+                  },
+                })
+                await new Promise((r) => setTimeout(r, 10))
+              }
+              if (text === "drift-mode") {
+                proc.onUpdate?.({ update: { sessionUpdate: "current_mode_update", currentModeId: "default" } })
+              }
+              if (text === "drift-config-mode") {
+                proc.onUpdate?.({ update: { sessionUpdate: "config_option_update", configId: "mode", value: "default" } })
+              }
+              if (text === "drift-config-options") {
+                proc.onUpdate?.({
+                  update: {
+                    sessionUpdate: "config_option_update",
+                    configOptions: [
+                      { id: "model", currentValue: "m1" },
+                      { id: "mode", currentValue: "auto" },
+                    ],
+                  },
+                })
+              }
+              if (text === "hang-in-plan") {
+                return await new Promise((_resolve, reject) => {
+                  signal?.addEventListener("abort", () => {
+                    const err = new Error("ACP request aborted") as any
+                    err.name = "AbortError"
+                    reject(err)
+                  })
+                })
+              }
+              return { stopReason: "end_turn" }
+            },
+            waitForIdle: async () => !(myProc === 1 && procIndex === 1 && setModeCalls.length >= 6),
+          }))
+        },
+      },
+    )
+
+    try {
+      // 1. Build turn when newSession omitted currentModeId: explicitly calls setMode("default"); fails once -> falls back to setConfigOption.
+      const t0 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "build" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "build init" }] }],
+      })
+      await readAllChunks(t0.stream)
+
+      // 2. Plan turn: switches to "plan" and immediately blocks switch_mode without prompting OpenCode.
+      const t1 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "switch-in-plan" }] }],
+      })
+      await readAllChunks(t1.stream)
+      assert.equal(assertCalls.length, 0)
+      assert.deepEqual(planReplies, [{ id: 99, result: { outcome: { outcome: "selected", optionId: "deny" } } }])
+
+      // 3. Second consecutive plan turn -> skips redundant setMode; emits current_mode_update back to default.
+      const t2 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "drift-mode" }] }],
+      })
+      await readAllChunks(t2.stream)
+
+      // 4. Third plan turn -> re-applies "plan"; emits flat config_option_update drift to "default".
+      const t3 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "drift-config-mode" }] }],
+      })
+      await readAllChunks(t3.stream)
+
+      // 5. Fourth plan turn -> re-applies "plan"; emits configOptions array drift to "auto".
+      const t3b = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "drift-config-options" }] }],
+      })
+      await readAllChunks(t3b.stream)
+
+      // 6. Switch to build -> re-applies "default" because configOptions drifted lastModeId to "auto".
+      const t4 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "build" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "build 1" }] }],
+      })
+      await readAllChunks(t4.stream)
+
+      // 7. Switch to plan and hang, then recycle process -> fresh proc resumes in default, re-applies plan.
+      const t5 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "hang-in-plan" }] }],
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      const t6 = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_mode", "x-opencode-agent": "plan" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "recover-plan" }] }],
+      })
+      await Promise.all([readAllChunks(t5.stream), readAllChunks(t6.stream)])
+
+      assert.deepEqual(setModeCalls, [
+        [1, "acp_mode_1", "default"],
+        [1, "acp_mode_1", "plan"],
+        [1, "acp_mode_1", "plan"],
+        [1, "acp_mode_1", "plan"],
+        [1, "acp_mode_1", "default"],
+        [1, "acp_mode_1", "plan"],
+        [2, "acp_mode_1", "plan"],
+      ])
+      assert.deepEqual(setConfigCalls, [[1, "acp_mode_1", "mode", "default"]])
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 })

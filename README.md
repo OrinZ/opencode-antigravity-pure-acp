@@ -9,10 +9,18 @@ This plugin is built as a thin UI passthrough over Google's unmodified local `ag
 - **Unmodified binary, official protocol:** Spawns stock `agy acp --stdio --process-per-session` and authenticates via official ACP `authenticate` (`oauth-personal`), scrubbing colliding API-key environment variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`) on spawn.
 - **Pure ACP (`mcpServers: []`):** Always passes `mcpServers: []`. No loopback MCP tool relay (`mcp_oc_*`), no `--ide-mcp-port`. Antigravity runs its own native agent loop, system prompt, workspace rules, MCP servers, and built-in tools.
 - **Zero outer-harness injection:** Uses OpenCode's provider-scoped `session.hook("context", ..., { providerID: "antigravity-acp" })` to clear OpenCode's `input.system` and `input.tools`. Non-Antigravity sessions never run any hook from this plugin.
-- **Permission gating (`mode: "default"`):** Never forces auto-approval mode. Every `session/request_permission` request from `agy acp` is routed through OpenCode's `ctx.permission.assert({ action: "antigravity.<kind>", ... })` card UI.
+- **Permission gating (`mode: "default"` & OpenCode V2 parity):** Never passes `--dangerously-skip-permissions` or forces `mode: "auto"`. Every `session/request_permission` request from `agy acp` is mapped onto OpenCode's native permission actions (`read`, `edit`, `shell`, `external_directory`, `grep`, `glob`, `webfetch`, `websearch`) via `ctx.permission.assert(...)`, honoring `opencode.jsonc` rules, built-in and custom agents, managed policies, and shared **Always Allow** grants (always replying `allow_once` / `reject_once` to `agy`). OpenCode's `plan` agent syncs `agy acp` to official `mode: "plan"` and blocks `switch_mode`, while non-plan agents remain in `mode: "default"`. Within this Pure-ACP / ToS boundary, OpenCode governs every permission prompt `agy acp` emits; operations `agy` auto-approves internally or blocks under `~/.gemini/antigravity-cli/settings.json` and its terminal sandbox remain governed by `agy`.
 - **Fail-fast quota cooldown:** Quota/permission failures halt the turn immediately and set a persisted 60-second cooldown with zero automatic retries.
 
 > **ToS Note:** Using consumer OAuth sessions through third-party UIs carries nonzero automated-detection risk depending on platform Terms of Service enforcement. This plugin never extracts OAuth tokens or spoofs private endpoints, and strictly delegates execution to unmodified `agy acp`.
+
+### Antigravity `settings.json` & Permission Precedence
+
+Because this plugin runs unmodified `agy acp` with `mcpServers: []`, Antigravity evaluates `~/.gemini/antigravity-cli/settings.json` *before* emitting `session/request_permission`. OpenCode only evaluates and gates tool calls that `agy` delegates to the ACP client:
+
+- **Non-workspace access & trusted workspaces:** Setting `"allowNonWorkspaceAccess": true` or trusting a broad folder (such as your home directory) in `"trustedWorkspaces"` causes `agy` to auto-approve non-workspace reads/edits internally before OpenCode's `external_directory` rules can run.
+- **Workspace reads (`.env` files):** Under `agy`'s default `"toolPermission": "request-review"`, workspace `read_file` calls—including un-gitignored `.env` files—are auto-allowed internally by `agy`. To delegate those reads to OpenCode, add explicit `"ask"` rules (for example, `"read_file(.env)"`, `"read_file(.env.*)"`) or set `"toolPermission": "strict"` in `~/.gemini/antigravity-cli/settings.json`.
+- **Underlying `agy` guardrails:** `agy`'s own `"deny"` rules and terminal sandbox remain enforced underneath OpenCode even when OpenCode allows an action.
 
 ## How This Differs From `system1970/opencode-antigravity-acp`
 
@@ -23,7 +31,7 @@ This plugin is built as a thin UI passthrough over Google's unmodified local `ag
 | **Agent loop / Tools** | Pure ACP (`mcpServers: []`, Antigravity native tools only) | Includes OpenCode MCP tool relay & Code Mode integration |
 | **SDK / Dependencies** | `@opencode/plugin` Promise API, **0 runtime dependencies** | `@opencode/plugin/effect` + external `effect` dependency |
 | **Hook Isolation** | Strictly provider-scoped (`{ providerID: "antigravity-acp" }`) | Uses global context hooks across sessions |
-| **Default Permissions** | `mode: "default"` (OpenCode permission card per tool call) | Defaults to `mode: "auto"` |
+| **Default Permissions** | `mode: "default"` / `"plan"` synced with native OpenCode permissions (`read`, `edit`, `shell`, `external_directory`, etc.) | Defaults to `mode: "auto"` |
 | **Desktop GUI Extras** | None (server-only plugin) | Includes Desktop GUI popover |
 | **Windows CLI Lookup** | Probes `%LOCALAPPDATA%\agy\bin` and `%LOCALAPPDATA%\Programs\Antigravity\bin` | Probes `%LOCALAPPDATA%\Programs\Antigravity\bin` |
 
@@ -95,8 +103,6 @@ npm run deploy:local
 Current audited backlog items tracked for incremental improvement:
 
 - **Deny-with-feedback:** Plain Deny stops the turn cleanly, while OpenCode's Deny-with-feedback (`Permission.CorrectedError`) does not yet loop user feedback back into the same `acpSessionId`.
-- **Always Allow persistence:** `ctx.permission.assert` does not yet pass `save` patterns, so "Always Allow" behaves like "Allow Once".
-- **Plan agent restrictions:** OpenCode's `plan` agent does not yet restrict mutating `antigravity.*` tool actions.
 - **Interactive questions / elicitation:** `agy` interactive question prompts are not yet bridged to OpenCode forms.
 - **Quota circuit-breaker false positives:** Normal assistant prose that quotes upstream quota/HTTP error strings can trip the regex circuit breaker.
 - **Minimal inline diff rendering:** Tool diffs currently surface concise status lines rather than rich structured OpenCode diff metadata.

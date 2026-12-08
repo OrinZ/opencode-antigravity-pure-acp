@@ -12,6 +12,14 @@ import {
   type AcpContentBlock,
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
+import {
+  analyzeShellCommand,
+  buildPermissionPlan,
+  desiredAcpModeForAgent,
+  isExpectedPermissionDenial,
+  normalizeToolKind,
+  type PermissionRule,
+} from "./permissions.ts"
 
 const CATALOG_KEY = "antigravity-acp:model-catalog:v2"
 const COOLDOWN_KEY = "antigravity-acp:cooldown"
@@ -47,6 +55,7 @@ export type BridgeAcpProcess = {
   newSession: (cwd: string) => Promise<any>
   resumeSession: (sessionId: string, cwd: string) => Promise<any>
   setModel: (sessionId: string, modelId: string) => Promise<any>
+  setMode: (sessionId: string, modeId: string) => Promise<any>
   setConfigOption: (sessionId: string, configId: string, value: string) => Promise<any>
   prompt: (sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal) => Promise<any>
   closeSession: (sessionId: string) => Promise<any>
@@ -72,6 +81,7 @@ type SessionState = {
   activeModelId?: string
   lastModelId?: string
   lastVariant?: string
+  lastModeId?: string
   lastContextUsed?: number
   activeTurn?: TurnState
   turnEpoch: number
@@ -859,6 +869,22 @@ export class Bridge {
         .catch(() => undefined)
       return
     }
+    if (kind === "current_mode_update") {
+      const modeId = update.currentModeId ?? update.modeId
+      if (typeof modeId === "string" && modeId) s.lastModeId = modeId
+      return
+    }
+    if (kind === "config_option_update") {
+      if (Array.isArray(update.configOptions)) {
+        const modeOpt = update.configOptions.find((opt: any) => (opt?.id ?? opt?.configId) === "mode")
+        const modeId = modeOpt?.currentValue ?? modeOpt?.value
+        if (typeof modeId === "string" && modeId) s.lastModeId = modeId
+      } else if ((update.configId ?? update.id) === "mode") {
+        const modeId = update.currentValue ?? update.value
+        if (typeof modeId === "string" && modeId) s.lastModeId = modeId
+      }
+      return
+    }
     if (turn.finished) return
 
     if (kind === "agent_thought_chunk") {
@@ -947,6 +973,25 @@ export class Bridge {
     }
   }
 
+  private async readLivePermissionRules(sessionID: string, agent: string): Promise<PermissionRule[] | undefined> {
+    try {
+      const agentRes = await this.ctx?.agent?.get?.({ agentID: agent as any })
+      const agentInfo = agentRes?.data ?? agentRes
+      if (!Array.isArray(agentInfo?.permissions)) return undefined
+      const rules: PermissionRule[] = [...agentInfo.permissions]
+      try {
+        const sessionRes = await this.ctx?.session?.get?.({ sessionID: sessionID as any })
+        const sessionInfo = sessionRes?.data ?? sessionRes
+        if (Array.isArray(sessionInfo?.permissions)) {
+          rules.push(...sessionInfo.permissions)
+        }
+      } catch {}
+      return rules
+    } catch {
+      return undefined
+    }
+  }
+
   private async handleServerRequest(
     s: SessionState,
     turn: TurnState,
@@ -981,8 +1026,6 @@ export class Bridge {
     }
 
     const toolCall = msg?.params?.toolCall ?? {}
-    const title = String(toolCall.title ?? toolCall.name ?? "Antigravity tool")
-    const kind = String(toolCall.kind ?? toolCall.name ?? "tool")
     const rawInput = toolCall.rawInput
     const rawCmd =
       typeof rawInput?.CommandLine === "string"
@@ -991,21 +1034,28 @@ export class Bridge {
           ? rawInput.command
           : undefined
     const command = rawCmd?.trim() || undefined
-
-    const resources: string[] = []
-    const locations = toolCall.locations
-    if (Array.isArray(locations)) {
-      for (const loc of locations) {
-        if (typeof loc?.path === "string" && loc.path) resources.push(loc.path)
-      }
+    const needsLiveRules =
+      normalizeToolKind(toolCall) === "execute" &&
+      Boolean(command) &&
+      analyzeShellCommand(command!).opaque
+    const liveRules = needsLiveRules ? await this.readLivePermissionRules(s.sessionID, agent) : undefined
+    if (turn.finished) {
+      proc.replyResult(msg.id, cancelOutcome())
+      return
     }
-    if (resources.length === 0) resources.push(command ?? title)
+
+    const plan = buildPermissionPlan(toolCall, s.cwd, { agent, liveRules })
+
+    if (plan.immediateDenyReason) {
+      proc.replyResult(msg.id, deny ? selectOutcome(deny) : cancelOutcome())
+      return
+    }
 
     if (!s.sessionID || s.sessionID === "__default__") {
       console.error("[antigravity-acp] permission request missing valid OpenCode sessionID", {
         sessionID: s.sessionID,
-        kind,
-        title,
+        kind: plan.kind,
+        title: plan.title,
       })
       proc.replyResult(msg.id, deny ? selectOutcome(deny) : cancelOutcome())
       return
@@ -1020,32 +1070,32 @@ export class Bridge {
 
     const decision = (async () => {
       try {
-        await this.ctx.permission.assert({
-          sessionID: s.sessionID as any,
-          agent: agent as any,
-          action: `antigravity.${kind}`,
-          resources,
-          metadata: {
-            tool: title,
-            kind,
-            ...(command ? { command } : {}),
-            ...(rawInput !== undefined ? { rawInput } : {}),
-          },
-        })
+        for (const req of plan.requests) {
+          if (turn.finished) return cancelOutcome()
+          await this.ctx.permission.assert({
+            sessionID: s.sessionID as any,
+            agent: agent as any,
+            action: req.action,
+            resources: req.resources,
+            ...(req.save && req.save.length > 0 ? { save: req.save } : {}),
+            metadata: {
+              tool: plan.title,
+              kind: plan.kind,
+              ...(plan.command ? { command: plan.command } : {}),
+              ...(req.metadata ?? {}),
+              ...(plan.inputSummary ? { input: plan.inputSummary } : {}),
+              ...(rawInput !== undefined ? { rawInput } : {}),
+            },
+          })
+        }
         return allow ? selectOutcome(allow) : cancelOutcome()
       } catch (err: any) {
-        const tag = String(err?._tag ?? err?.name ?? "")
-        const text = String(err?.message ?? err ?? "")
-        const expectedDenial =
-          tag === "Permission.DeclinedError" ||
-          tag === "Permission.CorrectedError" ||
-          tag === "Permission.BlockedError" ||
-          /declined|denied|blocked|rejected/i.test(text)
-        if (!expectedDenial) {
+        if (!isExpectedPermissionDenial(err)) {
+          const text = String(err?.message ?? err ?? "")
           console.error("[antigravity-acp] permission.assert error", {
             sessionID: s.sessionID,
             agent,
-            kind,
+            kind: plan.kind,
             error: text,
             err,
           })
@@ -1089,6 +1139,32 @@ export class Bridge {
       await proc.setConfigOption(acpSessionId, "thought_level", variant).catch(() => undefined)
     }
     s.lastVariant = thoughtLevel ?? ""
+  }
+
+  private async applySessionMode(
+    s: SessionState,
+    proc: BridgeAcpProcess,
+    acpSessionId: string,
+    agent: string,
+  ): Promise<void> {
+    const desiredMode = desiredAcpModeForAgent(agent)
+    if (s.lastModeId === desiredMode) return
+    try {
+      await proc.setMode(acpSessionId, desiredMode)
+      s.lastModeId = desiredMode
+    } catch {
+      try {
+        await proc.setConfigOption(acpSessionId, "mode", desiredMode)
+        s.lastModeId = desiredMode
+      } catch (err) {
+        console.warn("[antigravity-acp] failed to switch ACP session mode", {
+          sessionID: s.sessionID,
+          agent,
+          desiredMode,
+          error: String((err as any)?.message ?? err),
+        })
+      }
+    }
   }
 
   private finalizeTurn(s: SessionState, turn: TurnState, result: any, notice?: string): void {
@@ -1232,6 +1308,7 @@ export class Bridge {
         s.proc = undefined
         s.lastModelId = undefined
         s.lastVariant = undefined
+        s.lastModeId = undefined
         void stuck.dispose().catch(() => undefined)
       }
     }
@@ -1302,15 +1379,24 @@ export class Bridge {
             try {
               const info = await proc.resumeSession(stored, s.cwd)
               s.acpSessionId = String(info?.sessionId ?? stored)
+              s.lastModeId =
+                typeof info?.modes?.currentModeId === "string" && info.modes.currentModeId
+                  ? info.modes.currentModeId
+                  : undefined
               resumed = true
             } catch {
               await this.clearStoredSessionId(sessionID)
               s.acpSessionId = undefined
+              s.lastModeId = undefined
             }
           }
           if (!resumed) {
             const info = await proc.newSession(s.cwd)
             s.acpSessionId = String(info?.sessionId ?? "")
+            s.lastModeId =
+              typeof info?.modes?.currentModeId === "string" && info.modes.currentModeId
+                ? info.modes.currentModeId
+                : undefined
             await this.storeSessionId(sessionID, s.acpSessionId)
           }
           s.proc = proc
@@ -1319,6 +1405,7 @@ export class Bridge {
         if (proc && !proc.isClosed) void proc.dispose().catch(() => undefined)
         s.proc = undefined
         s.acpSessionId = undefined
+        s.lastModeId = undefined
         return this.emitImmediate(
           sessionID,
           `Antigravity ACP could not start: ${String((err as any)?.message ?? err)}`,
@@ -1414,6 +1501,7 @@ export class Bridge {
       void (async () => {
         try {
           await this.applyModelTarget(s, activeProc, acpSessionId, modelID, variant)
+          await this.applySessionMode(s, activeProc, acpSessionId, agent)
           if (turn.finished || s.activeTurn !== turn || turn.abortController.signal.aborted) {
             this.finalizeTurn(s, turn, { stopReason: "cancelled" })
             return
@@ -1480,6 +1568,7 @@ export class Bridge {
     const stagedDir = s.stagedDir
     s.proc = undefined
     s.acpSessionId = undefined
+    s.lastModeId = undefined
     s.stagedDir = undefined
     s.pendingMediaRefs = undefined
     if (proc) {
