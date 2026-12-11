@@ -355,7 +355,7 @@ describe("attachment URL and MIME helpers", () => {
 })
 
 describe("buildPromptBlocks", () => {
-  it("extracts only the latest non-system user message and formats parts", () => {
+  it("extracts the latest non-system user turn and formats parts", () => {
     const sampleB64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU="
     const blocks = buildPromptBlocks([
       { role: "system", content: [{ type: "text", text: "System prompt" }] },
@@ -561,6 +561,164 @@ describe("buildPromptBlocks", () => {
     }
   })
 
+  it("collects consecutive trailing user messages across system notices, supports string content, and isolates file pairing", () => {
+    const sampleB64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU="
+    const blocks = buildPromptBlocks([
+      { role: "system", content: [{ type: "text", text: "System prompt" }] },
+      { role: "user", content: [{ type: "text", text: "Earlier pre-assistant user message" }] },
+      { role: "assistant", content: [{ type: "text", text: "Assistant reply" }] },
+      { role: "user", content: [{ type: "text", text: "Inline comment 1" }] },
+      { role: "user", content: "Inline comment 2 (string)" },
+      { role: "system", content: [{ type: "text", text: "Date updated" }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inline comment 3" },
+          { type: "image", data: sampleB64 }, // non-file part ignored safely
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Main prompt" },
+          { type: "file", mediaType: "image/png", data: `data:image/png;base64,${sampleB64}` },
+        ],
+      },
+    ])
+
+    assert.deepEqual(blocks, [
+      {
+        type: "text",
+        text: "Inline comment 1\n\nInline comment 2 (string)\n\nInline comment 3\n\nMain prompt",
+      },
+      { type: "image", data: sampleB64, mimeType: "image/png" },
+    ])
+
+    // Preceding message ending with "Attached file: <path>" must not be paired with a file part in the next user message.
+    const existingLocalFile = path.resolve("package.json")
+    const stagedPayloads: Array<{ filename?: string; mediaType: string }> = []
+    const stageOut = path.join(os.tmpdir(), "isolated-pasted.pdf")
+    const isolated = buildPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: `Attached file: ${existingLocalFile}` }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              mediaType: "application/pdf",
+              filename: "pasted.pdf",
+              data: new Uint8Array([37, 80, 68, 70]),
+            },
+          ],
+        },
+      ],
+      {
+        fileExists: (p) => p === existingLocalFile,
+        stageFile: (_bytes, filename, mediaType) => {
+          stagedPayloads.push({ filename, mediaType })
+          return stageOut
+        },
+      },
+    )
+
+    assert.equal(stagedPayloads.length, 1)
+    assert.deepEqual(isolated, [
+      { type: "text", text: `Attached file: ${existingLocalFile}` },
+      {
+        type: "resource_link",
+        uri: pathToFileURL(stageOut).href,
+        name: "pasted.pdf",
+        mimeType: "application/pdf",
+      },
+    ])
+  })
+
+  it("prepends prior conversation history when includeHistory is true and skips it on brand-new chats", () => {
+    const sampleB64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU="
+    const withHistory = buildPromptBlocks(
+      [
+        { role: "system", content: [{ type: "text", text: "Outer system prompt" }] },
+        { role: "user", content: [{ type: "text", text: "Earlier task" }] },
+        { role: "assistant", content: [{ type: "text", text: "Done editing src/app.ts." }] },
+        { role: "user", content: [{ type: "text", text: "Quick /btw question?" }] },
+      ],
+      { includeHistory: true },
+    )
+    assert.equal(withHistory.length, 1)
+    assert.equal(withHistory[0]?.type, "text")
+    const text0 = (withHistory[0] as any).text as string
+    assert.ok(text0.startsWith("<prior_conversation>\n"))
+    assert.ok(text0.includes("[User]\nEarlier task"))
+    assert.ok(text0.includes("[Assistant]\nDone editing src/app.ts."))
+    assert.ok(text0.endsWith("</prior_conversation>\n\nQuick /btw question?"))
+    assert.equal(text0.includes("Outer system prompt"), false)
+
+    // Image-only current turn inserts a leading text block before the image block.
+    const imageTurnWithHistory = buildPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "Check screenshot next" }] },
+        { role: "assistant", content: [{ type: "text", text: "Ready." }] },
+        { role: "user", content: [{ type: "file", mediaType: "image/png", data: `data:image/png;base64,${sampleB64}` }] },
+      ],
+      { includeHistory: true },
+    )
+    assert.equal(imageTurnWithHistory.length, 2)
+    assert.equal(imageTurnWithHistory[0]?.type, "text")
+    assert.ok(((imageTurnWithHistory[0] as any).text as string).includes("[Assistant]\nReady."))
+    assert.deepEqual(imageTurnWithHistory[1], { type: "image", data: sampleB64, mimeType: "image/png" })
+
+    // Brand-new chat (no prior messages) with includeHistory: true leaves prompt untouched.
+    assert.deepEqual(
+      buildPromptBlocks(
+        [
+          { role: "system", content: [{ type: "text", text: "Outer system prompt" }] },
+          { role: "user", content: [{ type: "text", text: "Hello" }] },
+        ],
+        { includeHistory: true },
+      ),
+      [{ type: "text", text: "Hello" }],
+    )
+
+    // Intervening turns wrap in <intervening_conversation>, while includeHistory takes precedence if both are set.
+    const withIntervening = buildPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "U1" }] },
+        { role: "assistant", content: [{ type: "text", text: "A1" }] },
+        { role: "user", content: [{ type: "text", text: "Back to Antigravity" }] },
+      ],
+      {
+        interveningMessages: [
+          { role: "user", content: [{ type: "text", text: "Claude Q" }] },
+          { role: "assistant", content: [{ type: "text", text: "Claude A" }] },
+        ],
+      },
+    )
+    assert.equal(withIntervening.length, 1)
+    const intText = (withIntervening[0] as any).text as string
+    assert.ok(intText.startsWith("<intervening_conversation>\n"))
+    assert.ok(intText.includes("[User]\nClaude Q"))
+    assert.ok(intText.includes("[Assistant]\nClaude A"))
+    assert.ok(intText.endsWith("</intervening_conversation>\n\nBack to Antigravity"))
+
+    const bothSet = buildPromptBlocks(
+      [
+        { role: "user", content: [{ type: "text", text: "U1" }] },
+        { role: "assistant", content: [{ type: "text", text: "A1" }] },
+        { role: "user", content: [{ type: "text", text: "Back to Antigravity" }] },
+      ],
+      {
+        includeHistory: true,
+        interveningMessages: [{ role: "user", content: [{ type: "text", text: "Should not wrap" }] }],
+      },
+    )
+    assert.equal(bothSet.length, 1)
+    const bothText = (bothSet[0] as any).text as string
+    assert.ok(bothText.startsWith("<prior_conversation>\n"))
+    assert.equal(bothText.includes("<intervening_conversation>"), false)
+    assert.ok(bothText.endsWith("</prior_conversation>\n\nBack to Antigravity"))
+  })
+
   it("falls back to Continue. when no usable user content exists", () => {
     assert.deepEqual(buildPromptBlocks([]), [{ type: "text", text: "Continue." }])
     assert.deepEqual(
@@ -635,6 +793,96 @@ describe("sanitizeContextMessages", () => {
         role: "user",
         content: [
           { type: "text", text: "Analyze these" },
+          {
+            type: "text",
+            text: "[Attached media reference: cloud.pdf (application/pdf, provider: openai, ref: file_999)]",
+          },
+        ],
+      },
+    ])
+  })
+
+  it("collects resolvable media refs across consecutive trailing user messages and interleaved system notices", () => {
+    const readmePath = path.resolve("README.md")
+    const pkgPath = path.resolve("package.json")
+    const result = sanitizeContextMessages([
+      {
+        role: "user",
+        content: [
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "local", id: readmePath }, mediaType: "text/markdown" },
+            filename: "old-README.md",
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Done." }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Comment 1" },
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "local", id: readmePath }, mediaType: "text/markdown" },
+            filename: "README.md",
+          },
+        ],
+      },
+      {
+        role: "system",
+        content: [{ type: "text", text: "System notice" }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Main prompt" },
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "local", id: pkgPath }, mediaType: "application/json" },
+            filename: "package.json",
+          },
+          {
+            type: "media",
+            media: { source: { type: "ref", provider: "openai", id: "file_999" }, mediaType: "application/pdf" },
+            filename: "cloud.pdf",
+          },
+        ],
+      },
+    ])
+
+    assert.deepEqual(result.latestUserMediaRefs, [
+      { id: readmePath, provider: "local", mediaType: "text/markdown", filename: "README.md" },
+      { id: pkgPath, provider: "local", mediaType: "application/json", filename: "package.json" },
+    ])
+    assert.deepEqual(result.messages, [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `[Attached media reference: old-README.md (text/markdown, provider: local, ref: ${readmePath})]`,
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "Done." }],
+      },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Comment 1" }],
+      },
+      {
+        role: "system",
+        content: [{ type: "text", text: "System notice" }],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Main prompt" },
           {
             type: "text",
             text: "[Attached media reference: cloud.pdf (application/pdf, provider: openai, ref: file_999)]",
@@ -1497,6 +1745,653 @@ describe("Bridge permissions and Plan agent mode", () => {
         [2, "acp_mode_1", "plan"],
       ])
       assert.deepEqual(setConfigCalls, [[1, "acp_mode_1", "mode", "default"]])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+function msg(role: string, text: string, id?: string) {
+  return { ...(id ? { id } : {}), role, content: [{ type: "text", text }] }
+}
+
+function createDeferred() {
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+
+function assertWrappedPrompt(
+  text: string,
+  tag: "prior_conversation" | "intervening_conversation",
+  tail: string,
+) {
+  assert.ok(text.startsWith(`<${tag}>\n`), `expected <${tag}> prefix`)
+  assert.ok(text.endsWith(`</${tag}>\n\n${tail}`), `expected </${tag}> suffix ending with ${tail}`)
+}
+
+function createHistoryBridge(options?: {
+  storage?: ReturnType<typeof createTestStorage>
+  failResume?: boolean
+  onSetMode?: (modeId: string, callIndex: number) => Promise<void> | void
+  shouldRejectPrompt?: (callIndex: number) => boolean
+  onPrompt?: (callIndex: number, signal?: AbortSignal) => Promise<{ stopReason: string } | void> | void
+}) {
+  const storage = options?.storage ?? createTestStorage()
+  const sent: Array<{ sessionId: string; text: string }> = []
+  const counts = { newSession: 0, resumeSession: 0, prompt: 0, setMode: 0 }
+
+  const bridge = new Bridge(
+    {
+      storage,
+      session: {
+        get: async () => ({ location: { directory: process.cwd() } }),
+      },
+    },
+    process.cwd(),
+    () => undefined,
+    {
+      createProcess: () =>
+        createMockAcpProcess({
+          newSession: async () => ({ sessionId: `acp_${++counts.newSession}` }),
+          resumeSession: async (id) => {
+            counts.resumeSession++
+            if (options?.failResume) throw new Error("missing session")
+            return { sessionId: id }
+          },
+          setMode: async (_sid, modeId) => {
+            counts.setMode++
+            await options?.onSetMode?.(modeId, counts.setMode)
+            return {}
+          },
+          prompt: async (sid, blocks, signal) => {
+            counts.prompt++
+            if (options?.shouldRejectPrompt?.(counts.prompt)) {
+              throw new Error("transient prompt failure")
+            }
+            sent.push({ sessionId: sid, text: String((blocks[0] as any)?.text ?? "") })
+            const customResult = await options?.onPrompt?.(counts.prompt, signal)
+            return customResult ?? { stopReason: "end_turn" }
+          },
+        }),
+    },
+  )
+
+  const runTurn = async (
+    sessionId: string,
+    prompt: any[],
+    turnOpts?: { model?: string; agent?: string; abortSignal?: AbortSignal; recordContext?: boolean },
+  ) => {
+    if (turnOpts?.recordContext) {
+      bridge.recordPendingContext(sessionId, prompt, [])
+    }
+    const headers: Record<string, string> = { "x-opencode-session-id": sessionId }
+    if (turnOpts?.agent) headers["x-opencode-agent"] = turnOpts.agent
+    const res = await bridge.doStream(turnOpts?.model ?? "gemini-4-carbon", {
+      headers,
+      prompt,
+      ...(turnOpts?.abortSignal ? { abortSignal: turnOpts.abortSignal } : {}),
+    })
+    return readAllChunks(res.stream)
+  }
+
+  return { bridge, storage, sent, counts, runTurn }
+}
+
+describe("Bridge history seeding and provider round-trip sync", () => {
+  it("seeds prior history once on fresh newSession and not on follow-up turns", async () => {
+    const { bridge, sent, counts, runTurn } = createHistoryBridge()
+    try {
+      await runTurn("ses_btw", [
+        msg("user", "Main Q"),
+        msg("assistant", "Main A"),
+        msg("user", "Side question?"),
+      ])
+      await runTurn("ses_btw", [
+        msg("user", "Main Q"),
+        msg("assistant", "Main A"),
+        msg("user", "Side question?"),
+        msg("assistant", "Side answer"),
+        msg("user", "Follow-up"),
+      ])
+
+      assert.equal(counts.newSession, 1)
+      assert.equal(sent.length, 2)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Side question?")
+      assert.equal(sent[1]!.text, "Follow-up")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("skips history seeding when resumeSession succeeds", async () => {
+    const storage = createTestStorage()
+    await storage.set("antigravity-acp:session:ses_existing", "acp_resumed")
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({ storage })
+    try {
+      await runTurn("ses_existing", [
+        msg("user", "Old Q"),
+        msg("assistant", "Old A"),
+        msg("user", "Next Q"),
+      ])
+
+      assert.equal(counts.resumeSession, 1)
+      assert.equal(counts.newSession, 0)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0]!.sessionId, "acp_resumed")
+      assert.equal(sent[0]!.text, "Next Q")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("seeds prior history when resumeSession fails and falls back to newSession", async () => {
+    const storage = createTestStorage()
+    await storage.set("antigravity-acp:session:ses_fallback", "acp_gone")
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({ storage, failResume: true })
+    try {
+      await runTurn("ses_fallback", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Resumed prompt"),
+      ])
+
+      assert.equal(counts.resumeSession, 1)
+      assert.equal(counts.newSession, 1)
+      assert.equal(sent.length, 1)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Resumed prompt")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("preserves needsHistorySeed when cancelled before prompt dispatches", async () => {
+    const entered = createDeferred()
+    const release = createDeferred()
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({
+      onSetMode: async (_mode, call) => {
+        if (call === 1) {
+          entered.resolve()
+          await release.promise
+        }
+      },
+    })
+    try {
+      const ac = new AbortController()
+      const t1 = runTurn(
+        "ses_abort_seed",
+        [msg("user", "Earlier Q"), msg("assistant", "Earlier A"), msg("user", "Aborted before prompt")],
+        { abortSignal: ac.signal },
+      )
+      await entered.promise
+      ac.abort()
+      release.resolve()
+      await t1
+
+      await runTurn("ses_abort_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Retry turn"),
+      ])
+
+      assert.equal(counts.prompt, 1)
+      assert.equal(sent.length, 1)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Retry turn")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("preserves needsHistorySeed when prompt rejects so retry still seeds", async () => {
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({
+      shouldRejectPrompt: (call) => call === 1,
+    })
+    try {
+      const errChunks = await runTurn("ses_reject_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+      ])
+      assert.equal(errChunks.find((c) => c.type === "finish")?.finishReason?.raw, "error")
+
+      await runTurn("ses_reject_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+        msg("user", "Retried after failure"),
+      ])
+
+      assert.equal(counts.prompt, 2)
+      assert.equal(sent.length, 1)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Rejected turn\n\nRetried after failure")
+      assert.equal((sent[0]!.text.match(/Rejected turn/g) ?? []).length, 1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("catches up intervening turns across a live provider round-trip without resetting acpSessionId", async () => {
+    const { bridge, storage, sent, counts, runTurn } = createHistoryBridge()
+    try {
+      await runTurn("ses_rt", [msg("user", "Start in Antigravity", "u1")], { recordContext: true })
+
+      const toolMsg = {
+        id: "tool2",
+        role: "tool",
+        content: [{ type: "tool-result", toolName: "bash", output: { type: "text", value: "tests ok" } }],
+      }
+      const m3 = [
+        msg("user", "Start in Antigravity", "u1"),
+        msg("assistant", "ACP initial answer", "a1"),
+        msg("user", "Switch to Claude for a check", "u2"),
+        msg("assistant", "Running bash.", "a2"),
+        toolMsg,
+        msg("assistant", "Claude finished.", "a2b"),
+        msg("user", "Back to Antigravity", "u3"),
+      ]
+      await runTurn("ses_rt", m3, { recordContext: true })
+
+      const m4 = [...m3, msg("assistant", "ACP caught up.", "a3"), msg("user", "Follow-up", "u4")]
+      await runTurn("ses_rt", m4, { recordContext: true })
+
+      assert.equal(counts.newSession, 1)
+      assert.equal(sent.length, 3)
+      assert.deepEqual(
+        sent.map((p) => p.sessionId),
+        ["acp_1", "acp_1", "acp_1"],
+      )
+      assert.equal(sent[0]!.text, "Start in Antigravity")
+      assertWrappedPrompt(sent[1]!.text, "intervening_conversation", "Back to Antigravity")
+      assert.ok(sent[1]!.text.includes("Switch to Claude for a check"))
+      assert.ok(sent[1]!.text.includes("tests ok"))
+      assert.equal(sent[1]!.text.includes("ACP initial answer"), false)
+      assert.equal(sent[2]!.text, "Follow-up")
+      assert.equal((await storage.get("antigravity-acp:session:ses_rt"))?.lastSyncedUserId, "u4")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("catches up intervening turns across bridge restart using persisted lastSyncedUserId", async () => {
+    const storage = createTestStorage()
+    await storage.set("antigravity-acp:session:ses_restart", {
+      sessionId: "acp_saved",
+      lastSyncedUserId: "u2",
+    })
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({ storage })
+    try {
+      await runTurn(
+        "ses_restart",
+        [
+          msg("user", "Old ACP turn", "u1"),
+          msg("assistant", "Old ACP reply", "a1"),
+          msg("user", "Last synced ACP turn", "u2"),
+          msg("assistant", "Last synced reply", "a2"),
+          msg("user", "Another provider turn", "u3"),
+          msg("assistant", "Another provider answer", "a3"),
+          msg("user", "Return after restart", "u4"),
+        ],
+        { recordContext: true },
+      )
+
+      assert.equal(counts.newSession, 0)
+      assert.equal(counts.resumeSession, 1)
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0]!.sessionId, "acp_saved")
+      assertWrappedPrompt(sent[0]!.text, "intervening_conversation", "Return after restart")
+      assert.ok(sent[0]!.text.includes("Another provider turn"))
+      assert.equal(sent[0]!.text.includes("Old ACP turn"), false)
+      assert.equal((await storage.get("antigravity-acp:session:ses_restart"))?.lastSyncedUserId, "u4")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("preserves lastSyncedUserId when a round-trip turn aborts before prompt dispatches", async () => {
+    const entered = createDeferred()
+    const release = createDeferred()
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({
+      onSetMode: async (mode) => {
+        if (mode === "plan") {
+          entered.resolve()
+          await release.promise
+        }
+      },
+    })
+    try {
+      await runTurn("ses_rt_abort", [msg("user", "Initial", "u1")], { recordContext: true })
+
+      const ac = new AbortController()
+      const t2 = runTurn(
+        "ses_rt_abort",
+        [
+          msg("user", "Initial", "u1"),
+          msg("assistant", "Reply 1", "a1"),
+          msg("user", "Other Q", "u2"),
+          msg("assistant", "Other A", "a2"),
+          msg("user", "Aborted return", "u3"),
+        ],
+        { agent: "plan", abortSignal: ac.signal, recordContext: true },
+      )
+      await entered.promise
+      ac.abort()
+      release.resolve()
+      await t2
+
+      await runTurn(
+        "ses_rt_abort",
+        [
+          msg("user", "Initial", "u1"),
+          msg("assistant", "Reply 1", "a1"),
+          msg("user", "Other Q", "u2"),
+          msg("assistant", "Other A", "a2"),
+          msg("user", "Retried return", "u3_retry"),
+        ],
+        { recordContext: true },
+      )
+
+      assert.equal(counts.prompt, 2)
+      assert.equal(sent.length, 2)
+      assertWrappedPrompt(sent[1]!.text, "intervening_conversation", "Retried return")
+      assert.ok(sent[1]!.text.includes("Other Q"))
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("preserves lastSyncedUserId in memory and storage when a round-trip prompt rejects", async () => {
+    const storage = createTestStorage()
+    await storage.set("antigravity-acp:session:ses_rt_reject", {
+      sessionId: "acp_saved",
+      lastSyncedUserId: "u1",
+    })
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({
+      storage,
+      shouldRejectPrompt: (call) => call === 1,
+    })
+    try {
+      const failedChunks = await runTurn(
+        "ses_rt_reject",
+        [
+          msg("user", "Initial", "u1"),
+          msg("assistant", "ACP reply", "a1"),
+          msg("user", "Claude turn", "u2"),
+          msg("assistant", "Claude answer", "a2"),
+          msg("user", "Failing return", "u3_fail"),
+        ],
+        { recordContext: true },
+      )
+      assert.equal(failedChunks.find((c) => c.type === "finish")?.finishReason?.raw, "error")
+      assert.equal((await storage.get("antigravity-acp:session:ses_rt_reject"))?.lastSyncedUserId, "u1")
+
+      await runTurn(
+        "ses_rt_reject",
+        [
+          msg("user", "Initial", "u1"),
+          msg("assistant", "ACP reply", "a1"),
+          msg("user", "Claude turn", "u2"),
+          msg("assistant", "Claude answer", "a2"),
+          msg("user", "Failing return", "u3_fail"),
+          msg("user", "Retried return", "u3_ok"),
+        ],
+        { recordContext: true },
+      )
+
+      assert.equal(counts.prompt, 2)
+      assert.equal(sent.length, 1)
+      assert.equal((await storage.get("antigravity-acp:session:ses_rt_reject"))?.lastSyncedUserId, "u3_ok")
+      assertWrappedPrompt(sent[0]!.text, "intervening_conversation", "Failing return\n\nRetried return")
+      assert.ok(sent[0]!.text.includes("Claude turn"))
+      assert.equal((sent[0]!.text.match(/Failing return/g) ?? []).length, 1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("passes model-scaled contextLimit budget into history seeding", async () => {
+    const { bridge, sent, runTurn } = createHistoryBridge()
+    bridge.recordModelContextLimit("claude-sonnet-5-5", 200_000)
+    bridge.recordModelContextLimit("gemini-4-carbon", 1_048_576)
+    const bigHistory = [
+      msg("user", "Goal start"),
+      msg("assistant", "M".repeat(220_000)),
+      msg("assistant", "Recent conclusion"),
+      msg("user", "Fork question?"),
+    ]
+    try {
+      await runTurn("ses_200k", bigHistory, { model: "claude-sonnet-5-5" })
+      await runTurn("ses_1m", bigHistory, { model: "gemini-4-carbon" })
+
+      assert.equal(sent.length, 2)
+      assert.ok(sent[0]!.text.length < 200_000)
+      assert.ok(sent[1]!.text.length > 220_000)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("advances sync state when a delivered prompt returns cancelled after abort", async () => {
+    const entered1 = createDeferred()
+    const release1 = createDeferred()
+    const entered2 = createDeferred()
+    const release2 = createDeferred()
+    const { bridge, storage, sent, counts, runTurn } = createHistoryBridge({
+      onPrompt: async (call) => {
+        if (call === 1) {
+          entered1.resolve()
+          await release1.promise
+          return { stopReason: "cancelled" }
+        }
+        if (call === 2) {
+          entered2.resolve()
+          await release2.promise
+          return { stopReason: "cancelled" }
+        }
+      },
+    })
+    try {
+      const ac1 = new AbortController()
+      const t1 = runTurn(
+        "ses_cancel_delivered",
+        [msg("user", "Earlier Q", "u0"), msg("assistant", "Earlier A", "a0"), msg("user", "Seeded then cancelled", "u1")],
+        { abortSignal: ac1.signal, recordContext: true },
+      )
+      await entered1.promise
+      const turn1Done = bridge.sessions.get("ses_cancel_delivered")?.activeTurn?.done
+      assert.ok(turn1Done)
+      ac1.abort()
+      release1.resolve()
+      await Promise.all([t1, turn1Done])
+      assert.equal((await storage.get("antigravity-acp:session:ses_cancel_delivered"))?.lastSyncedUserId, "u1")
+
+      const ac2 = new AbortController()
+      const t2 = runTurn(
+        "ses_cancel_delivered",
+        [
+          msg("user", "Earlier Q", "u0"),
+          msg("assistant", "Earlier A", "a0"),
+          msg("user", "Seeded then cancelled", "u1"),
+          msg("assistant", "Partial 1", "a1"),
+          msg("user", "Second cancelled", "u2"),
+        ],
+        { abortSignal: ac2.signal, recordContext: true },
+      )
+      await entered2.promise
+      const turn2Done = bridge.sessions.get("ses_cancel_delivered")?.activeTurn?.done
+      assert.ok(turn2Done)
+      ac2.abort()
+      release2.resolve()
+      await Promise.all([t2, turn2Done])
+      assert.equal((await storage.get("antigravity-acp:session:ses_cancel_delivered"))?.lastSyncedUserId, "u2")
+
+      await runTurn(
+        "ses_cancel_delivered",
+        [
+          msg("user", "Earlier Q", "u0"),
+          msg("assistant", "Earlier A", "a0"),
+          msg("user", "Seeded then cancelled", "u1"),
+          msg("assistant", "Partial 1", "a1"),
+          msg("user", "Second cancelled", "u2"),
+          msg("assistant", "Partial 2", "a2"),
+          msg("user", "After cancels", "u3"),
+        ],
+        { recordContext: true },
+      )
+
+      assert.equal(counts.newSession, 1)
+      assert.equal(sent.length, 3)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Seeded then cancelled")
+      assert.equal(sent[1]!.text, "Second cancelled")
+      assert.equal(sent[2]!.text, "After cancels")
+      assert.equal((await storage.get("antigravity-acp:session:ses_cancel_delivered"))?.lastSyncedUserId, "u3")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("preserves pending history seed across bridge restart after failed first prompt", async () => {
+    const storage = createTestStorage()
+
+    const b1 = createHistoryBridge({
+      storage,
+      shouldRejectPrompt: (call) => call === 1,
+    })
+    try {
+      const errChunks = await b1.runTurn("ses_restart_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+      ])
+      assert.equal(errChunks.find((c) => c.type === "finish")?.finishReason?.raw, "error")
+      assert.deepEqual(await storage.get("antigravity-acp:session:ses_restart_seed"), {
+        sessionId: "acp_1",
+        seeded: false,
+      })
+    } finally {
+      await b1.bridge.disposeAll()
+    }
+
+    const b2 = createHistoryBridge({ storage })
+    try {
+      await b2.runTurn("ses_restart_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+        msg("user", "Retried after restart"),
+      ])
+      assert.equal(b2.counts.resumeSession, 1)
+      assert.equal(b2.counts.newSession, 0)
+      assert.equal(b2.sent.length, 1)
+      assertWrappedPrompt(b2.sent[0]!.text, "prior_conversation", "Rejected turn\n\nRetried after restart")
+      assert.deepEqual(await storage.get("antigravity-acp:session:ses_restart_seed"), {
+        sessionId: "acp_1",
+      })
+    } finally {
+      await b2.bridge.disposeAll()
+    }
+
+    const b3 = createHistoryBridge({ storage })
+    try {
+      await b3.runTurn("ses_restart_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+        msg("user", "Retried after restart"),
+        msg("assistant", "Seeded reply"),
+        msg("user", "Follow-up"),
+      ])
+      assert.equal(b3.counts.resumeSession, 1)
+      assert.equal(b3.counts.newSession, 0)
+      assert.equal(b3.sent[0]!.text, "Follow-up")
+    } finally {
+      await b3.bridge.disposeAll()
+    }
+  })
+
+  it("preserves pending history seed when an unseeded process closes and resumes in-process", async () => {
+    const { bridge, sent, counts, runTurn } = createHistoryBridge({
+      shouldRejectPrompt: (call) => call === 1,
+    })
+    try {
+      const errChunks = await runTurn("ses_recycle_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+      ])
+      assert.equal(errChunks.find((c) => c.type === "finish")?.finishReason?.raw, "error")
+
+      await bridge.sessions.get("ses_recycle_seed")?.proc?.dispose()
+
+      await runTurn("ses_recycle_seed", [
+        msg("user", "Earlier Q"),
+        msg("assistant", "Earlier A"),
+        msg("user", "Rejected turn"),
+        msg("user", "Retried after recycle"),
+      ])
+      assert.equal(counts.newSession, 1)
+      assert.equal(counts.resumeSession, 1)
+      assert.equal(sent.length, 1)
+      assertWrappedPrompt(sent[0]!.text, "prior_conversation", "Rejected turn\n\nRetried after recycle")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  it("strips inline binary payloads in recordPendingContext and clears pending context on pre-capture abort", async () => {
+    const { bridge } = createHistoryBridge()
+    try {
+      const inputMessages = [
+        {
+          id: "u1",
+          role: "user",
+          content: [
+            {
+              type: "file",
+              filename: "doc.pdf",
+              mediaType: "application/pdf",
+              data: new Uint8Array([37, 80, 68, 70]),
+            },
+            {
+              type: "media",
+              filename: "pic.png",
+              media: { mediaType: "image/png", source: { type: "base64", data: "AAAA" } },
+            },
+          ],
+        },
+      ]
+
+      bridge.recordPendingContext("ses_pending_strip", inputMessages, [
+        { id: "file:///doc.pdf", provider: "local", mediaType: "application/pdf", filename: "doc.pdf" },
+      ])
+
+      // Original caller array must not be mutated.
+      assert.equal("data" in inputMessages[0]!.content[0]!, true)
+      assert.equal((inputMessages[0]!.content[1] as any).media.source.data, "AAAA")
+
+      const stored = bridge.sessions.get("ses_pending_strip")?.pendingContextMessages
+      assert.ok(stored)
+      const storedFile = stored[0].content[0]
+      const storedMedia = stored[0].content[1]
+      assert.equal("data" in storedFile, false)
+      assert.equal(storedFile.filename, "doc.pdf")
+      assert.equal(storedFile.mediaType, "application/pdf")
+      assert.equal("media" in storedMedia, false)
+      assert.equal(storedMedia.filename, "pic.png")
+      assert.equal(storedMedia.mediaType, "image/png")
+
+      const ac = new AbortController()
+      ac.abort()
+      const res = await bridge.doStream("gemini-4-carbon", {
+        headers: { "x-opencode-session-id": "ses_pending_strip" },
+        abortSignal: ac.signal,
+        prompt: inputMessages,
+      })
+      await readAllChunks(res.stream)
+
+      assert.equal(bridge.sessions.get("ses_pending_strip")?.pendingContextMessages, undefined)
+      assert.equal(bridge.sessions.get("ses_pending_strip")?.pendingMediaRefs, undefined)
     } finally {
       await bridge.disposeAll()
     }

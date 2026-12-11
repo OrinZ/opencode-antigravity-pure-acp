@@ -113,7 +113,7 @@ export default Plugin.define({
         const sanitized = sanitizeContextMessages(input.messages)
         input.messages = sanitized.messages
         if (typeof input.sessionID === "string" && input.sessionID) {
-          bridge.recordPendingMediaRefs(input.sessionID, sanitized.latestUserMediaRefs)
+          bridge.recordPendingContext(input.sessionID, sanitized.messages, sanitized.latestUserMediaRefs)
         }
       },
       { providerID: ACP_PROVIDER_ID as any },

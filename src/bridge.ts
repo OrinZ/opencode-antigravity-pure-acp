@@ -13,6 +13,13 @@ import {
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
 import {
+  extractInterveningMessages,
+  findLatestUserTurnIndices,
+  formatPriorHistory,
+  historyCharBudgetForContextLimit,
+  latestUserTurnId,
+} from "./history.ts"
+import {
   analyzeShellCommand,
   buildPermissionPlan,
   desiredAcpModeForAgent,
@@ -42,6 +49,9 @@ export type BuildPromptBlocksOptions = {
   readLocalFile?: (filePath: string, maxBytes: number) => Uint8Array | undefined
   fileExists?: (filePath: string) => boolean
   mediaRefs?: readonly PendingMediaRef[]
+  includeHistory?: boolean
+  interveningMessages?: readonly any[]
+  maxHistoryChars?: number
 }
 
 export type BridgeAcpProcess = {
@@ -89,6 +99,9 @@ type SessionState = {
   stagedDir?: string
   stagedSeq: number
   pendingMediaRefs?: PendingMediaRef[]
+  pendingContextMessages?: readonly any[]
+  needsHistorySeed?: boolean
+  lastSyncedUserId?: string
 }
 
 type TurnState = {
@@ -323,13 +336,7 @@ export function sanitizeContextMessages(messages: any): {
   latestUserMediaRefs: PendingMediaRef[]
 } {
   if (!Array.isArray(messages)) return { messages, latestUserMediaRefs: [] }
-  let lastUserIndex = -1
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") {
-      lastUserIndex = i
-      break
-    }
-  }
+  const latestUserIndices = new Set(findLatestUserTurnIndices(messages))
 
   const latestUserMediaRefs: PendingMediaRef[] = []
   const sanitized = messages.map((msg: any, msgIndex: number) => {
@@ -362,7 +369,7 @@ export function sanitizeContextMessages(messages: any): {
             ? { filename: part.filename.trim() }
             : {}),
         }
-        if (msgIndex === lastUserIndex && isResolvableMediaRefId(ref.id)) {
+        if (latestUserIndices.has(msgIndex) && isResolvableMediaRefId(ref.id)) {
           latestUserMediaRefs.push(ref)
         } else {
           content.push({ type: "text", text: formatMediaRefFallback(ref) })
@@ -541,35 +548,67 @@ function pushMediaRefBlock(
   blocks.push({ type: "text", text: formatMediaRefFallback(ref) })
 }
 
+function prependTextBlock(blocks: AcpContentBlock[], prefix: string | undefined): void {
+  if (!prefix) return
+  if (blocks[0]?.type === "text") {
+    blocks[0] = { type: "text", text: `${prefix}\n\n${blocks[0].text}` }
+  } else {
+    blocks.unshift({ type: "text", text: prefix })
+  }
+}
+
 export function buildPromptBlocks(prompt: any, options?: BuildPromptBlocksOptions): AcpContentBlock[] {
   const fileExists = options?.fileExists ?? defaultFileExists
   const readLocalFile = options?.readLocalFile ?? defaultReadLocalFile
-  const messages: any[] = Array.isArray(prompt) ? prompt.filter((m) => m && m.role !== "system") : []
-  let lastUser = -1
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") {
-      lastUser = i
-      break
-    }
-  }
+  const messages: any[] = Array.isArray(prompt) ? prompt : []
+  const userIndices = findLatestUserTurnIndices(messages)
   const blocks: AcpContentBlock[] = []
-  const user = lastUser >= 0 ? messages[lastUser] : undefined
-  if (user && Array.isArray(user.content)) {
-    for (const part of user.content) {
-      if (!part || typeof part !== "object") continue
-      if (part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        blocks.push({ type: "text", text: part.text })
-      } else if (part.type === "file") {
-        pushFilePartBlock(blocks, part, options, fileExists, readLocalFile)
+
+  for (const idx of userIndices) {
+    const user = messages[idx]
+    const msgBlocks: AcpContentBlock[] = []
+    if (typeof user?.content === "string") {
+      if (user.content.length > 0) msgBlocks.push({ type: "text", text: user.content })
+    } else if (Array.isArray(user?.content)) {
+      for (const part of user.content) {
+        if (!part || typeof part !== "object") continue
+        if (part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
+          msgBlocks.push({ type: "text", text: part.text })
+        } else if (part.type === "file") {
+          pushFilePartBlock(msgBlocks, part, options, fileExists, readLocalFile)
+        }
       }
     }
+    if (msgBlocks.length === 0) continue
+    const prevBlock = blocks[blocks.length - 1]
+    const firstMsgBlock = msgBlocks[0]
+    if (prevBlock?.type === "text" && firstMsgBlock?.type === "text") {
+      prevBlock.text = `${prevBlock.text}\n\n${firstMsgBlock.text}`
+      blocks.push(...msgBlocks.slice(1))
+    } else {
+      blocks.push(...msgBlocks)
+    }
   }
+
   if (options?.mediaRefs) {
     for (const ref of options.mediaRefs) {
       pushMediaRefBlock(blocks, ref, readLocalFile)
     }
   }
   if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." })
+
+  const historyPrefix = options?.includeHistory
+    ? formatPriorHistory(
+        userIndices.length > 0 ? messages.slice(0, userIndices[0]) : messages,
+        options.maxHistoryChars !== undefined ? { maxChars: options.maxHistoryChars } : undefined,
+      )
+    : options?.interveningMessages && options.interveningMessages.length > 0
+      ? formatPriorHistory(options.interveningMessages, {
+          mode: "intervening",
+          ...(options.maxHistoryChars !== undefined ? { maxChars: options.maxHistoryChars } : {}),
+        })
+      : undefined
+  prependTextBlock(blocks, historyPrefix)
   return blocks
 }
 
@@ -639,6 +678,30 @@ export function resolveModelTarget(
   const acpModelId = chosen?.acpModelId ?? model.defaultAcpModelId
   const thoughtLevel = chosen?.id && chosen.id.toLowerCase() !== "default" ? chosen.id : undefined
   return { acpModelId, thoughtLevel }
+}
+
+function stripPendingContextPayloads(messages: readonly any[]): any[] {
+  return messages.map((msg) => {
+    if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) return msg
+    let changed = false
+    const content = msg.content.map((part: any) => {
+      if (!part || typeof part !== "object") return part
+      if (part.type === "file" && "data" in part) {
+        changed = true
+        return { type: "file", filename: part.filename, mediaType: part.mediaType }
+      }
+      if (part.type === "media" && part.media && typeof part.media === "object") {
+        changed = true
+        return {
+          type: "media",
+          filename: part.filename,
+          mediaType: part.mediaType ?? part.media.mediaType,
+        }
+      }
+      return part
+    })
+    return changed ? { ...msg, content } : msg
+  })
 }
 
 export class Bridge {
@@ -728,11 +791,12 @@ export class Bridge {
     return s
   }
 
-  recordPendingMediaRefs(sessionID: string, refs: PendingMediaRef[]): void {
+  recordPendingContext(sessionID: string, messages: readonly any[], refs: PendingMediaRef[]): void {
     if (!sessionID) return
     const existing = this.sessions.get(sessionID)
-    if (!existing && refs.length === 0) return
+    if (!existing && refs.length === 0 && messages.length === 0) return
     const s = existing ?? this.getOrCreate(sessionID)
+    s.pendingContextMessages = messages.length > 0 ? stripPendingContextPayloads(messages) : undefined
     s.pendingMediaRefs = refs.length > 0 ? refs : undefined
   }
 
@@ -768,19 +832,40 @@ export class Bridge {
     return this.fallbackCwd
   }
 
-  private async readStoredSessionId(sessionID: string): Promise<string | undefined> {
+  private async readStoredSession(
+    sessionID: string,
+  ): Promise<{ sessionId: string; lastSyncedUserId?: string; seeded: boolean } | undefined> {
     try {
       const value = await this.ctx.storage.get(`${SESSION_PREFIX}${sessionID}`)
-      return typeof value === "string" && value ? value : undefined
+      if (typeof value === "string" && value) return { sessionId: value, seeded: true }
+      if (value && typeof value === "object" && typeof value.sessionId === "string" && value.sessionId) {
+        return {
+          sessionId: value.sessionId,
+          ...(typeof value.lastSyncedUserId === "string" && value.lastSyncedUserId
+            ? { lastSyncedUserId: value.lastSyncedUserId }
+            : {}),
+          seeded: value.seeded !== false,
+        }
+      }
+      return undefined
     } catch {
       return undefined
     }
   }
 
-  private async storeSessionId(sessionID: string, acpSessionId: string): Promise<void> {
+  private async storeSession(
+    sessionID: string,
+    acpSessionId: string,
+    lastSyncedUserId?: string,
+    seeded = true,
+  ): Promise<void> {
     if (!acpSessionId) return
     try {
-      await this.ctx.storage.set(`${SESSION_PREFIX}${sessionID}`, acpSessionId)
+      await this.ctx.storage.set(`${SESSION_PREFIX}${sessionID}`, {
+        sessionId: acpSessionId,
+        ...(lastSyncedUserId ? { lastSyncedUserId } : {}),
+        ...(!seeded ? { seeded: false } : {}),
+      })
     } catch {}
   }
 
@@ -1321,6 +1406,10 @@ export class Bridge {
     const agent = readHeader(headers, "x-opencode-agent") ?? "build"
     const s = this.getOrCreate(sessionID)
     s.activeModelId = modelID
+    const mediaRefs = s.pendingMediaRefs
+    s.pendingMediaRefs = undefined
+    const contextMessages = s.pendingContextMessages
+    s.pendingContextMessages = undefined
 
     const epoch = ++s.turnEpoch
     const initialPrevTurn = this.cancelActiveTurn(s)
@@ -1374,20 +1463,30 @@ export class Bridge {
           await proc.initialize()
           await proc.authenticate()
           let resumed = false
-          const stored = s.acpSessionId ?? (await this.readStoredSessionId(sessionID))
+          const stored = s.acpSessionId
+            ? {
+                sessionId: s.acpSessionId,
+                lastSyncedUserId: s.lastSyncedUserId,
+                seeded: !s.needsHistorySeed,
+              }
+            : await this.readStoredSession(sessionID)
           if (stored) {
             try {
-              const info = await proc.resumeSession(stored, s.cwd)
-              s.acpSessionId = String(info?.sessionId ?? stored)
+              const info = await proc.resumeSession(stored.sessionId, s.cwd)
+              s.acpSessionId = String(info?.sessionId ?? stored.sessionId)
               s.lastModeId =
                 typeof info?.modes?.currentModeId === "string" && info.modes.currentModeId
                   ? info.modes.currentModeId
                   : undefined
+              s.lastSyncedUserId = stored.lastSyncedUserId
+              s.needsHistorySeed = !stored.seeded
               resumed = true
             } catch {
               await this.clearStoredSessionId(sessionID)
               s.acpSessionId = undefined
               s.lastModeId = undefined
+              s.lastSyncedUserId = undefined
+              s.needsHistorySeed = false
             }
           }
           if (!resumed) {
@@ -1397,7 +1496,9 @@ export class Bridge {
               typeof info?.modes?.currentModeId === "string" && info.modes.currentModeId
                 ? info.modes.currentModeId
                 : undefined
-            await this.storeSessionId(sessionID, s.acpSessionId)
+            s.lastSyncedUserId = undefined
+            s.needsHistorySeed = Boolean(s.acpSessionId)
+            await this.storeSession(sessionID, s.acpSessionId, undefined, false)
           }
           s.proc = proc
         }
@@ -1406,6 +1507,8 @@ export class Bridge {
         s.proc = undefined
         s.acpSessionId = undefined
         s.lastModeId = undefined
+        s.lastSyncedUserId = undefined
+        s.needsHistorySeed = false
         return this.emitImmediate(
           sessionID,
           `Antigravity ACP could not start: ${String((err as any)?.message ?? err)}`,
@@ -1463,9 +1566,6 @@ export class Bridge {
         options.abortSignal.addEventListener("abort", onOuterAbort, { once: true })
       }
 
-      const mediaRefs = s.pendingMediaRefs
-      s.pendingMediaRefs = undefined
-
       s.activeTurn = turn
       activeProc.setActiveSession(acpSessionId)
       activeProc.onUpdate = (params) => this.handleUpdate(s, turn, params)
@@ -1506,12 +1606,38 @@ export class Bridge {
             this.finalizeTurn(s, turn, { stopReason: "cancelled" })
             return
           }
+          const modelEntry = this.catalog.find((m) => m.id === modelID)
+          const maxHistoryChars = historyCharBudgetForContextLimit(modelEntry?.contextLimit)
+          const includeHistory = Boolean(s.needsHistorySeed)
+          const idSourceMessages = contextMessages ?? (Array.isArray(options?.prompt) ? options.prompt : undefined)
+          const interveningMessages =
+            !includeHistory && s.lastSyncedUserId && idSourceMessages
+              ? extractInterveningMessages(idSourceMessages, s.lastSyncedUserId)
+              : undefined
           const blocks = buildPromptBlocks(options?.prompt, {
             stageFile: (bytes, filename, mediaType) =>
               this.stageAttachment(s, bytes, filename, mediaType),
             mediaRefs,
+            includeHistory,
+            interveningMessages,
+            maxHistoryChars,
           })
+          const nextSyncedUserId = latestUserTurnId(idSourceMessages)
           const result = await activeProc.prompt(acpSessionId, blocks, turn.abortController.signal)
+          if (!turn.abortedOnQuota && s.acpSessionId === acpSessionId) {
+            let shouldPersist = false
+            if (includeHistory && s.needsHistorySeed) {
+              s.needsHistorySeed = false
+              shouldPersist = true
+            }
+            if (nextSyncedUserId && nextSyncedUserId !== s.lastSyncedUserId) {
+              s.lastSyncedUserId = nextSyncedUserId
+              shouldPersist = true
+            }
+            if (shouldPersist) {
+              await this.storeSession(sessionID, acpSessionId, s.lastSyncedUserId, !s.needsHistorySeed)
+            }
+          }
           this.finalizeTurn(s, turn, result)
         } catch (err: any) {
           if (isAbortError(err)) {
@@ -1571,6 +1697,9 @@ export class Bridge {
     s.lastModeId = undefined
     s.stagedDir = undefined
     s.pendingMediaRefs = undefined
+    s.pendingContextMessages = undefined
+    s.lastSyncedUserId = undefined
+    s.needsHistorySeed = false
     if (proc) {
       try {
         if (sessionId) await proc.closeSession(sessionId)

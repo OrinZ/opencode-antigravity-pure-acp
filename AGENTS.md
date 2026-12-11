@@ -3,6 +3,7 @@
 ## Architecture & Pure-ACP Invariants
 
 - **Pure ACP passthrough:** Keep `mcpServers: []` in `session/new` and `session/resume`. Never add loopback MCP relays, `--ide-mcp-port`, outer system prompts, or outer tool schemas.
+- **Scoped user-prompt context continuity (deliberate exception):** Never inject outer system prompts or tool schemas, but preserve the bounded user-prompt history prefixes in `src/history.ts` and `src/bridge.ts`: `<prior_conversation>` once on fresh/unseeded ACP sessions (persisted via `seeded: false` until the first prompt succeeds) and append-only `<intervening_conversation>` deltas on provider round-trips anchored by persisted `lastSyncedUserId`. Budgets scale from the active model's `contextLimit` (`32K–400K` chars, `100K` default), strip `system` messages and reasoning, replace attachment payloads with labels, and length-cap tool inputs/outputs.
 - **Provider-scoped isolation:** Register `session.hook("context" | "model.request" | "title", ..., { providerID: ACP_PROVIDER_ID })` and `aisdk.hook(..., { providerID: ACP_PROVIDER_ID })` strictly scoped to `antigravity-acp`. Non-Antigravity sessions must never execute plugin hooks or have their messages mutated.
 - **Permission mode:** Always run `agy acp` in default mode (`mode: "default"`) and gate `session/request_permission` through `ctx.permission.assert(...)`.
 - **Zero runtime dependencies:** Do not add runtime `"dependencies"` to `package.json`. OpenCode provides `@opencode/plugin` at runtime; use only Node.js built-ins.

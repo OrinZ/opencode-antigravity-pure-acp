@@ -2,7 +2,7 @@
   "name": "opencode-antigravity-pure-acp",
   "version": "0.1.0",
   "type": "module",
-  "description": "Minimal Pure ACP provider plugin for OpenCode exposing unmodified Google Antigravity (agy acp) models with zero outer-harness injection",
+  "description": "Minimal Pure ACP provider plugin for OpenCode exposing unmodified Google Antigravity (agy acp) models without outer system-prompt or tool injection",
   "license": "MIT",
   "repository": {
     "type": "git",
