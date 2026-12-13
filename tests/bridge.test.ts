@@ -6,6 +6,8 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   Bridge,
+  FORM_EVENT_TYPES,
+  SESSION_EVENT_TYPES,
   buildPromptBlocks,
   buildUsage,
   extractToolContentText,
@@ -17,6 +19,7 @@ import {
   resolveLocalFilePath,
   resolveModelTarget,
   sanitizeContextMessages,
+  subscribeBridgeEvents,
   toolResultText,
   type BridgeAcpProcess,
 } from "../src/bridge.ts"
@@ -2395,5 +2398,816 @@ describe("Bridge history seeding and provider round-trip sync", () => {
     } finally {
       await bridge.disposeAll()
     }
+  })
+})
+
+function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 2_000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`))
+    }, timeoutMs)
+    timer.unref?.()
+    promise.then(
+      (val) => {
+        clearTimeout(timer)
+        resolve(val)
+      },
+      (err) => {
+        clearTimeout(timer)
+        reject(err)
+      },
+    )
+  })
+}
+
+describe("subscribeBridgeEvents", () => {
+  type StreamAttemptCtx = { attempt: number; signal: AbortSignal; types: readonly string[] }
+  type StreamHandler = (info: StreamAttemptCtx) => any
+
+  const waitForAbortDone = (signal: AbortSignal): Promise<IteratorResult<any>> =>
+    new Promise<IteratorResult<any>>((resolve) => {
+      if (signal.aborted) resolve({ value: undefined, done: true })
+      else signal.addEventListener("abort", () => resolve({ value: undefined, done: true }), { once: true })
+    })
+
+  const flushTurn = () => new Promise<void>((r) => setImmediate(r))
+
+  const idleEventStream = (signal: AbortSignal) => ({
+    [Symbol.asyncIterator]: () => ({
+      next: () => waitForAbortDone(signal),
+    }),
+  })
+
+  const onceEventStream = (evt: any, signal: AbortSignal, after?: () => Promise<IteratorResult<any>>) => {
+    let step = 0
+    return {
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          if (step++ === 0) return { value: evt, done: false }
+          return after ? await after() : await waitForAbortDone(signal)
+        },
+      }),
+    }
+  }
+
+  const failingStream = (err: unknown) => ({
+    [Symbol.asyncIterator]: () => ({
+      next: async () => {
+        throw err
+      },
+    }),
+  })
+
+  const isExactEventTypes = (types: readonly string[], expected: readonly string[]) =>
+    types.length === expected.length && expected.every((t, i) => types[i] === t)
+
+  function createEventCtx(handlers: { session?: StreamHandler; form?: StreamHandler }) {
+    const attempts = { session: 0, form: 0 }
+    const seenTypes: { session: string[][]; form: string[][] } = { session: [], form: [] }
+    const ctx = {
+      event: {
+        subscribe: ({ types, signal }: { types: readonly string[]; signal: AbortSignal }) => {
+          const isSession = isExactEventTypes(types, SESSION_EVENT_TYPES)
+          const isForm = isExactEventTypes(types, FORM_EVENT_TYPES)
+          assert.ok(isSession !== isForm, `Unexpected event types: ${JSON.stringify(types)}`)
+          const stream = isSession ? "session" : "form"
+          const attempt = ++attempts[stream]
+          seenTypes[stream].push([...types])
+          const handler = handlers[stream]
+          return handler ? handler({ attempt, signal, types }) : idleEventStream(signal)
+        },
+      },
+    }
+    return { ctx, attempts, seenTypes }
+  }
+
+  async function withWarnCapture(
+    fn: (tools: {
+      warnings: any[][]
+      waitForWarn: (predicate: (args: any[]) => boolean, label: string) => Promise<void>
+    }) => Promise<void>,
+  ): Promise<void> {
+    const warnings: any[][] = []
+    const waiters: Array<{ predicate: (args: any[]) => boolean; resolve: () => void }> = []
+    const origWarn = console.warn
+    console.warn = (...args: any[]) => {
+      warnings.push(args)
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (waiters[i]!.predicate(args)) {
+          waiters[i]!.resolve()
+          waiters.splice(i, 1)
+        }
+      }
+    }
+    const waitForWarn = (predicate: (args: any[]) => boolean, label: string) => {
+      if (warnings.some(predicate)) return Promise.resolve()
+      const deferred = createDeferred()
+      waiters.push({ predicate, resolve: deferred.resolve })
+      return withTimeout(deferred.promise, label)
+    }
+    try {
+      await fn({ warnings, waitForWarn })
+    } finally {
+      console.warn = origWarn
+    }
+  }
+
+  it("pins exact session and form event-type wire literals", () => {
+    assert.deepEqual([...SESSION_EVENT_TYPES], [
+      "session.execution.interrupted",
+      "session.execution.failed",
+      "session.deleted",
+    ])
+    assert.deepEqual([...FORM_EVENT_TYPES], ["form.replied", "form.cancelled"])
+  })
+
+  it("isolates unsupported form event types while transient session startup failures recover", async () => {
+    await withWarnCapture(async ({ warnings, waitForWarn }) => {
+      const handled: any[] = []
+      const deletedDelivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts, seenTypes } = createEventCtx({
+        form: () => failingStream(new Error("unknown event type: form.replied")),
+        session: ({ attempt, signal }) =>
+          attempt === 1
+            ? failingStream(new Error("ECONNRESET startup transient"))
+            : onceEventStream({ type: "session.deleted", data: { sessionID: "ses_live" } }, signal),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              if (evt?.type === "session.deleted") deletedDelivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await waitForWarn(
+          (w) => String(w[0] ?? "").includes("event subscription disabled") && w[1]?.stream === "form",
+          "form disabled warning",
+        )
+        await withTimeout(deletedDelivered.promise, "session.deleted delivery")
+        ac.abort()
+
+        assert.deepEqual(seenTypes.session[0], [
+          "session.execution.interrupted",
+          "session.execution.failed",
+          "session.deleted",
+        ])
+        assert.equal(attempts.form, 1)
+        assert.equal(attempts.session, 2)
+        assert.deepEqual(handled, [{ type: "session.deleted", data: { sessionID: "ses_live" } }])
+        assert.equal(
+          warnings.filter((w) => String(w[0] ?? "").includes("event subscription error") && w[1]?.stream === "form").length,
+          1,
+        )
+        assert.equal(
+          warnings.filter((w) => String(w[0] ?? "").includes("event subscription disabled") && w[1]?.stream === "form")
+            .length,
+          1,
+        )
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("bounds flapping form subscription retries at maxRetries", async () => {
+    await withWarnCapture(async ({ warnings, waitForWarn }) => {
+      const handled: any[] = []
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        form: ({ attempt, signal }) =>
+          onceEventStream(
+            { type: "form.replied", data: { id: `f_${attempt}`, sessionID: "s1", answer: {} } },
+            signal,
+            async () => {
+              throw new Error("stream reset")
+            },
+          ),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          { disposed: false, handleEvent: (evt: any) => handled.push(evt) },
+          ac.signal,
+          { retryBaseMs: 0, maxRetries: 2, minHealthyMs: 1_000 },
+        )
+        await waitForWarn(
+          (w) => String(w[0] ?? "").includes("event subscription gave up"),
+          "flapping stream gave-up warning",
+        )
+        await flushTurn()
+        ac.abort()
+
+        // Initial attempt + 2 retries = 3 attempts max.
+        assert.equal(attempts.form, 3)
+        assert.equal(handled.length, 3)
+        assert.equal(warnings.filter((w) => String(w[0] ?? "").includes("event subscription error")).length, 3)
+        const gaveUpWarnings = warnings.filter((w) => String(w[0] ?? "").includes("event subscription gave up"))
+        assert.equal(gaveUpWarnings.length, 1)
+        assert.deepEqual(gaveUpWarnings[0]?.[1], { stream: "form", retries: 2 })
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("resets the retry budget for long-lived healthy form streams", async () => {
+    await withWarnCapture(async () => {
+      const handled: any[] = []
+      const reachedFourth = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        form: ({ attempt, signal }) =>
+          onceEventStream(
+            { type: "form.replied", data: { id: `fh_${attempt}`, sessionID: "s1", answer: {} } },
+            signal,
+            attempt < 4
+              ? async () => {
+                  await new Promise((r) => setTimeout(r, 20))
+                  throw new Error("periodic idle disconnect")
+                }
+              : undefined,
+          ),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              if (handled.length >= 4) reachedFourth.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 1, minHealthyMs: 10 },
+        )
+        await withTimeout(reachedFourth.promise, "4th healthy stream event")
+        ac.abort()
+
+        assert.equal(attempts.form, 4)
+        assert.equal(handled.length, 4)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("recovers transient form startup failures with bounded backoff", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const handled: any[] = []
+      const recovered = createDeferred()
+      const ac = new AbortController()
+      const repliedEvt = {
+        id: "evt_rec",
+        created: 1765572830000,
+        type: "form.replied",
+        data: { id: "frm_rec", sessionID: "s1", answer: { q0: "Yes" } },
+      }
+      const { ctx, attempts } = createEventCtx({
+        form: ({ attempt, signal }) =>
+          attempt === 1 ? failingStream(new Error("ECONNRESET startup transient")) : onceEventStream(repliedEvt, signal),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              recovered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(recovered.promise, "recovered form.replied event")
+        ac.abort()
+
+        assert.equal(attempts.form, 2)
+        assert.deepEqual(handled, [repliedEvt])
+        assert.equal(warnings.length, 1)
+        assert.equal(warnings[0]?.[1]?.stream, "form")
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("delivers session events when event.subscribe returns a Promise of an async iterable", async () => {
+    const handled: any[] = []
+    const delivered = createDeferred()
+    const ac = new AbortController()
+    const { ctx } = createEventCtx({
+      session: async ({ signal }) =>
+        onceEventStream({ type: "session.deleted", data: { sessionID: "ses_promise" } }, signal),
+    })
+
+    try {
+      subscribeBridgeEvents(
+        ctx,
+        {
+          disposed: false,
+          handleEvent: (evt: any) => {
+            handled.push(evt)
+            delivered.resolve()
+          },
+        },
+        ac.signal,
+        { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+      )
+      await withTimeout(delivered.promise, "session.deleted via Promise subscribe")
+      ac.abort()
+      assert.deepEqual(handled, [{ type: "session.deleted", data: { sessionID: "ses_promise" } }])
+    } finally {
+      ac.abort()
+    }
+  })
+
+  it("resubscribes after normal iterator completion instead of dying silently", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const handled: any[] = []
+      const secondDelivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: ({ attempt, signal }) =>
+          onceEventStream(
+            { type: "session.deleted", data: { sessionID: `ses_done_${attempt}` } },
+            signal,
+            // Attempt 1 ends normally (host closed the stream); attempt 2 idles after its event.
+            attempt === 1 ? async () => ({ value: undefined, done: true }) : undefined,
+          ),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              if (handled.length >= 2) secondDelivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(secondDelivered.promise, "session event after normal stream completion")
+        ac.abort()
+        assert.equal(attempts.session, 2)
+        assert.deepEqual(
+          handled.map((e) => e.data.sessionID),
+          ["ses_done_1", "ses_done_2"],
+        )
+        assert.equal(warnings.some((w) => String(w[0] ?? "").includes("event subscription ended")), true)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("retries the session stream when its error merely mentions an unknown event type", async () => {
+    await withWarnCapture(async () => {
+      const handled: any[] = []
+      const delivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: ({ attempt, signal }) =>
+          attempt === 1
+            ? failingStream(new Error("unknown event type: session.deleted"))
+            : onceEventStream({ type: "session.deleted", data: { sessionID: "ses_retry" } }, signal),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              delivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(delivered.promise, "session.deleted after unknown-type transient")
+        ac.abort()
+        assert.equal(attempts.session, 2)
+        assert.deepEqual(handled, [{ type: "session.deleted", data: { sessionID: "ses_retry" } }])
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("does not permanently bail the form stream on non-event-type errors or mid-stream errors", async () => {
+    const transientCases: Array<{ label: string; failAttempt1: () => any }> = [
+      { label: "bare unknown", failAttempt1: () => failingStream(new Error("unknown session ses_transient")) },
+      { label: "invalid session id", failAttempt1: () => Promise.reject(new Error("invalid session id")) },
+      { label: "invalid session event", failAttempt1: () => failingStream(new Error("invalid session event: ses_x")) },
+      { label: "unknown host event", failAttempt1: () => Promise.reject(new Error("unknown host event")) },
+      { label: "invalid event payload", failAttempt1: () => failingStream(new Error("invalid event payload")) },
+      {
+        label: "unknown event handler",
+        failAttempt1: () => Promise.reject(new Error("unknown event handler blew up")),
+      },
+      {
+        label: "cyclic cause transient",
+        failAttempt1: () => {
+          const cyc: any = new Error("transient cycle")
+          cyc.cause = cyc
+          return Promise.reject(cyc)
+        },
+      },
+    ]
+
+    for (const tc of transientCases) {
+      await withWarnCapture(async () => {
+        const handled: any[] = []
+        const delivered = createDeferred()
+        const ac = new AbortController()
+        const { ctx, attempts } = createEventCtx({
+          form: ({ attempt, signal }) =>
+            attempt === 1
+              ? tc.failAttempt1()
+              : onceEventStream({ type: "form.replied", data: { id: "f_ok", sessionID: "s1", answer: {} } }, signal),
+        })
+
+        try {
+          subscribeBridgeEvents(
+            ctx,
+            {
+              disposed: false,
+              handleEvent: (evt: any) => {
+                handled.push(evt)
+                delivered.resolve()
+              },
+            },
+            ac.signal,
+            { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+          )
+          await withTimeout(delivered.promise, `form.replied after ${tc.label}`)
+          ac.abort()
+          assert.equal(attempts.form, 2, `Expected retry for ${tc.label}`)
+          assert.equal(handled.length, 1)
+        } finally {
+          ac.abort()
+        }
+      })
+    }
+
+    // Once a form stream has delivered events, even an "unknown event type" mid-stream error retries instead of bailing permanently.
+    await withWarnCapture(async () => {
+      const handled: any[] = []
+      const secondDelivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        form: ({ attempt, signal }) =>
+          attempt === 1
+            ? onceEventStream(
+                { type: "form.replied", data: { id: "f_mid_1", sessionID: "s1", answer: {} } },
+                signal,
+                async () => {
+                  throw new Error("unknown event type: form.replied")
+                },
+              )
+            : onceEventStream({ type: "form.replied", data: { id: "f_mid_2", sessionID: "s1", answer: {} } }, signal),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              if (handled.length >= 2) secondDelivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(secondDelivered.promise, "form.replied after mid-stream error")
+        ac.abort()
+        assert.equal(attempts.form, 2)
+        assert.equal(handled.length, 2)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("permanently bails the form stream before delivery on unsupported/invalid/coded event-type errors", async () => {
+    const bailCases: Array<{ label: string; fail: () => any }> = [
+      { label: "async unsupported", fail: () => Promise.reject(new Error("unsupported form event type")) },
+      {
+        label: "sync invalid",
+        fail: () => {
+          throw new Error("invalid subscription event")
+        },
+      },
+      {
+        label: "event type not supported",
+        fail: () => failingStream(new Error("event type not supported: form.replied")),
+      },
+      {
+        label: "unrecognized event type",
+        fail: () => failingStream(new Error("unrecognized event type: form.cancelled")),
+      },
+      { label: "UnknownEventType message", fail: () => Promise.reject(new Error("UnknownEventType: form.replied")) },
+      {
+        label: "UnknownEventTypeError name",
+        fail: () => Promise.reject(Object.assign(new Error("rejected"), { name: "UnknownEventTypeError" })),
+      },
+      {
+        label: "UNSUPPORTED_EVENT_TYPE code",
+        fail: () => Promise.reject(Object.assign(new Error("rejected"), { code: "UNSUPPORTED_EVENT_TYPE" })),
+      },
+      {
+        label: "event type is not recognized",
+        fail: () => failingStream(new Error("event type 'form.replied' is not recognized")),
+      },
+      {
+        label: "event type is not known",
+        fail: () => failingStream(new Error("event type form.replied is not known")),
+      },
+      {
+        label: "underscore event_types are not supported",
+        fail: () => Promise.reject(new Error("event_types are not supported")),
+      },
+      {
+        label: "EVENT_TYPE_NOT_SUPPORTED code",
+        fail: () => Promise.reject(Object.assign(new Error("rejected"), { code: "EVENT_TYPE_NOT_SUPPORTED" })),
+      },
+      {
+        label: "wrapped error/cause chain tag",
+        fail: () =>
+          Promise.reject(
+            Object.assign(new Error("RPC failed"), {
+              error: { cause: Object.assign(new Error("rejected"), { _tag: "EventTypeNotSupportedError" }) },
+            }),
+          ),
+      },
+    ]
+
+    for (const tc of bailCases) {
+      await withWarnCapture(async ({ warnings, waitForWarn }) => {
+        const ac = new AbortController()
+        const { ctx, attempts } = createEventCtx({ form: () => tc.fail() })
+        try {
+          subscribeBridgeEvents(
+            ctx,
+            { disposed: false, handleEvent: () => {} },
+            ac.signal,
+            { retryBaseMs: 0, maxRetries: 2, minHealthyMs: 500 },
+          )
+          await waitForWarn(
+            (w) => String(w[0] ?? "").includes("event subscription disabled") && w[1]?.stream === "form",
+            `form disabled warning (${tc.label})`,
+          )
+          await flushTurn()
+          ac.abort()
+
+          assert.equal(attempts.form, 1, `Expected permanent bail on attempt 1 for ${tc.label}`)
+          assert.equal(warnings.filter((w) => String(w[0] ?? "").includes("event subscription error")).length, 1)
+          const disabledWarnings = warnings.filter((w) =>
+            String(w[0] ?? "").includes("event subscription disabled"),
+          )
+          assert.equal(disabledWarnings.length, 1)
+          assert.deepEqual(disabledWarnings[0]?.[1], { stream: "form", reason: "unsupported event type" })
+          assert.equal(warnings.filter((w) => String(w[0] ?? "").includes("event subscription gave up")).length, 0)
+        } finally {
+          ac.abort()
+        }
+      })
+    }
+  })
+
+  it("warns once when event.subscribe is unavailable and when session retries are exhausted", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const ac = new AbortController()
+      try {
+        subscribeBridgeEvents({}, { disposed: false, handleEvent: () => {} }, ac.signal)
+        assert.equal(
+          warnings.filter((w) => String(w[0] ?? "").includes("event subscription unavailable")).length,
+          1,
+        )
+      } finally {
+        ac.abort()
+      }
+    })
+
+    await withWarnCapture(async ({ warnings, waitForWarn }) => {
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: () => failingStream(new Error("host not ready")),
+      })
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          { disposed: false, handleEvent: () => {} },
+          ac.signal,
+          { retryBaseMs: 0, maxRetries: 1, minHealthyMs: 1_000 },
+        )
+        await waitForWarn(
+          (w) => String(w[0] ?? "").includes("event subscription gave up"),
+          "session stream gave-up warning",
+        )
+        await flushTurn()
+        ac.abort()
+
+        assert.equal(attempts.session, 2)
+        assert.equal(
+          warnings.filter(
+            (w) => String(w[0] ?? "").includes("event subscription error") && w[1]?.stream === "session",
+          ).length,
+          2,
+        )
+        const gaveUpWarnings = warnings.filter((w) => String(w[0] ?? "").includes("event subscription gave up"))
+        assert.equal(gaveUpWarnings.length, 1)
+        assert.deepEqual(gaveUpWarnings[0]?.[1], { stream: "session", retries: 1 })
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("retries host-side AbortError while local signal is live and exits silently on local abort", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const handled: any[] = []
+      const delivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: ({ attempt, signal }) =>
+          attempt === 1
+            ? failingStream(Object.assign(new Error("This operation was aborted"), { name: "AbortError" }))
+            : onceEventStream(
+                { type: "session.deleted", data: { sessionID: "ses_after_abort" } },
+                signal,
+                () =>
+                  new Promise<IteratorResult<any>>((_, reject) => {
+                    const abortErr = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))
+                    if (signal.aborted) abortErr()
+                    else signal.addEventListener("abort", abortErr, { once: true })
+                  }),
+              ),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              delivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(delivered.promise, "session.deleted after host AbortError")
+        ac.abort()
+        await flushTurn()
+
+        assert.equal(attempts.session, 2)
+        assert.deepEqual(handled, [{ type: "session.deleted", data: { sessionID: "ses_after_abort" } }])
+        assert.equal(warnings.length, 1)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("recovers when event.subscribe rejects, throws synchronously, or returns a non-async-iterable", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const handled: any[] = []
+      const delivered = createDeferred()
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: ({ attempt, signal }) => {
+          if (attempt === 1) return Promise.reject(new Error("rpc transport down"))
+          if (attempt === 2) throw new Error("sync subscribe failure")
+          if (attempt === 3) return {} as any
+          return onceEventStream({ type: "session.deleted", data: { sessionID: "ses_sub_recovered" } }, signal)
+        },
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              handled.push(evt)
+              delivered.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 3, minHealthyMs: 500 },
+        )
+        await withTimeout(delivered.promise, "session.deleted after subscribe failures")
+        ac.abort()
+
+        assert.equal(attempts.session, 4)
+        assert.deepEqual(handled, [{ type: "session.deleted", data: { sessionID: "ses_sub_recovered" } }])
+        assert.equal(warnings.length, 3)
+        assert.match(String(warnings[0]?.[1]?.error ?? ""), /rpc transport down/)
+        assert.match(String(warnings[1]?.[1]?.error ?? ""), /sync subscribe failure/)
+        assert.match(String(warnings[2]?.[1]?.error ?? ""), /did not return an async iterable/)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("keeps the stream open when bridge.handleEvent throws on a single event", async () => {
+    await withWarnCapture(async ({ warnings }) => {
+      const handled: string[] = []
+      const secondHandled = createDeferred()
+      const ac = new AbortController()
+      const evts = [
+        { type: "session.deleted", data: { sessionID: "ses_bad" } },
+        { type: "session.deleted", data: { sessionID: "ses_good" } },
+      ]
+      const { ctx, attempts } = createEventCtx({
+        session: ({ signal }) => {
+          let step = 0
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: async () =>
+                step < evts.length ? { value: evts[step++], done: false } : await waitForAbortDone(signal),
+            }),
+          }
+        },
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          {
+            disposed: false,
+            handleEvent: (evt: any) => {
+              if (evt?.data?.sessionID === "ses_bad") throw new Error("handler boom")
+              handled.push(evt.data.sessionID)
+              if (evt?.data?.sessionID === "ses_good") secondHandled.resolve()
+            },
+          },
+          ac.signal,
+          { retryBaseMs: 5, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await withTimeout(secondHandled.promise, "second event delivered after handler error")
+        ac.abort()
+
+        assert.equal(attempts.session, 1)
+        assert.deepEqual(handled, ["ses_good"])
+        const handlerWarnings = warnings.filter((w) => String(w[0] ?? "").includes("event handler error"))
+        assert.equal(handlerWarnings.length, 1)
+        assert.deepEqual(handlerWarnings[0]?.[1], { stream: "session", error: "handler boom" })
+        assert.equal(warnings.filter((w) => String(w[0] ?? "").includes("event subscription error")).length, 0)
+      } finally {
+        ac.abort()
+      }
+    })
+  })
+
+  it("cancels an active backoff sleep cleanly when aborted mid-backoff", async () => {
+    await withWarnCapture(async ({ warnings, waitForWarn }) => {
+      const ac = new AbortController()
+      const { ctx, attempts } = createEventCtx({
+        session: () => failingStream(new Error("transient before backoff")),
+      })
+
+      try {
+        subscribeBridgeEvents(
+          ctx,
+          { disposed: false, handleEvent: () => {} },
+          ac.signal,
+          { retryBaseMs: 60_000, maxRetries: 2, minHealthyMs: 500 },
+        )
+        await waitForWarn(
+          (w) => String(w[0] ?? "").includes("event subscription error") && w[1]?.stream === "session",
+          "session error entering backoff",
+        )
+        ac.abort()
+        await flushTurn()
+
+        assert.equal(attempts.session, 1)
+        assert.equal(warnings.length, 1)
+      } finally {
+        ac.abort()
+      }
+    })
   })
 })

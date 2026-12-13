@@ -33,6 +33,12 @@ const COOLDOWN_KEY = "antigravity-acp:cooldown"
 const SESSION_PREFIX = "antigravity-acp:session:"
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS = 3_000
+export const SESSION_EVENT_TYPES = [
+  "session.execution.interrupted",
+  "session.execution.failed",
+  "session.deleted",
+] as const
+export const FORM_EVENT_TYPES = ["form.replied", "form.cancelled"] as const
 const MAX_EMBEDDED_TEXT_BYTES = 256 * 1024
 const MAX_LOCAL_IMAGE_BYTES = 10 * 1024 * 1024
 const QUOTA_PATTERN = /RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED|API error \(attempt \d+\)/i
@@ -1718,4 +1724,142 @@ export class Bridge {
     this.disposed = true
     for (const s of [...this.sessions.values()]) await this.disposeSession(s)
   }
+}
+
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    let timer: NodeJS.Timeout | undefined
+    const finish = () => {
+      if (timer) clearTimeout(timer)
+      signal.removeEventListener("abort", finish)
+      resolve()
+    }
+    signal.addEventListener("abort", finish, { once: true })
+    timer = setTimeout(finish, ms)
+  })
+}
+
+const UNSUPPORTED_EVENT_PATTERNS: readonly RegExp[] = [
+  // "unknown event type", "unsupported form event type", "unrecognized event_types",
+  // or "invalid subscription event" (not "invalid event payload", "unknown event handler",
+  // "invalid session event", or "unknown host event").
+  /\b(?:unknown|unsupported|unrecognized|invalid)\s+(?:(?:form|subscription)\s+)?events?(?:[\s_-]types?\b|(?=$|[:;,.)!?\]]))/i,
+  // "event type not supported", "event type 'form.replied' is not recognized/known/supported",
+  // "event_types are not supported"
+  /\bevent[\s_-]types?\b(?:\s+['"`]?[\w.-]+['"`]?)?\s+(?:is\s+|are\s+)?(?:not\s+(?:supported|recognized|known)|unsupported|unknown|unrecognized|invalid)\b/i,
+  // Structured error codes / names: UnknownEventType, UNSUPPORTED_EVENT_TYPE,
+  // EVENT_TYPE_NOT_SUPPORTED, EventTypeNotSupported
+  /\b(?:(?:unknown|unsupported|unrecognized|invalid)[_-]?event[_-]?types?|event[_-]?types?[_-]?(?:not[_-]?(?:supported|recognized|known)|unsupported|unknown|unrecognized|invalid))/i,
+]
+
+function isUnsupportedEventTypeError(err: unknown): boolean {
+  const visited = new Set<unknown>()
+  const queue: Array<{ value: unknown; depth: number }> = [{ value: err, depth: 0 }]
+  while (queue.length > 0) {
+    const { value: cur, depth } = queue.shift()!
+    if (cur === undefined || cur === null || depth >= 4 || visited.has(cur)) continue
+    visited.add(cur)
+    const e = cur as any
+    const text =
+      typeof cur === "object"
+        ? [e.code, e._tag, e.name, e.message]
+            .filter((v): v is string => typeof v === "string" && v.length > 0)
+            .join(" ")
+        : String(cur)
+    if (UNSUPPORTED_EVENT_PATTERNS.some((re) => re.test(text))) return true
+    if (typeof cur === "object") {
+      if (e.error !== undefined) queue.push({ value: e.error, depth: depth + 1 })
+      if (e.cause !== undefined) queue.push({ value: e.cause, depth: depth + 1 })
+    }
+  }
+  return false
+}
+
+/**
+ * Subscribe separately to session lifecycle events and form events so an
+ * unsupported form subscription cannot silence core session cleanup.
+ */
+export function subscribeBridgeEvents(
+  ctx: any,
+  bridge: Pick<Bridge, "disposed" | "handleEvent">,
+  signal: AbortSignal,
+  options?: { retryBaseMs?: number; maxRetries?: number; minHealthyMs?: number },
+): void {
+  if (typeof ctx?.event?.subscribe !== "function") {
+    console.warn("[antigravity-acp] event subscription unavailable", {
+      reason: "ctx.event.subscribe is not a function",
+    })
+    return
+  }
+  const retryBaseMs = options?.retryBaseMs ?? 1_000
+  const maxRetries = options?.maxRetries ?? 3
+  const minHealthyMs = options?.minHealthyMs ?? 30_000
+
+  const startStream = (label: "session" | "form", types: readonly string[]) => {
+    void (async () => {
+      let retries = 0
+      let everDelivered = false
+      // Returns true when the caller should resubscribe after a bounded backoff.
+      const backoffOrGiveUp = async (startedAt: number): Promise<boolean> => {
+        if (Date.now() - startedAt >= minHealthyMs) retries = 0
+        if (retries >= maxRetries) {
+          console.warn("[antigravity-acp] event subscription gave up", { stream: label, retries })
+          return false
+        }
+        const delayMs = Math.min(5_000, retryBaseMs * 2 ** retries)
+        retries++
+        await waitWithAbort(delayMs, signal)
+        return !bridge.disposed && !signal.aborted
+      }
+      while (!bridge.disposed && !signal.aborted) {
+        const startedAt = Date.now()
+        try {
+          // Awaited like every other ctx RPC: the host may return a Promise of
+          // an async iterable, and awaiting a plain iterable is an identity.
+          const sub = await ctx.event.subscribe({ signal, types: [...types] })
+          if (!sub || typeof sub[Symbol.asyncIterator] !== "function") {
+            throw new Error("event subscribe did not return an async iterable")
+          }
+          for await (const evt of sub) {
+            if (bridge.disposed || signal.aborted) return
+            everDelivered = true
+            try {
+              bridge.handleEvent(evt)
+            } catch (handlerErr: any) {
+              console.warn("[antigravity-acp] event handler error", {
+                stream: label,
+                error: String(handlerErr?.message ?? handlerErr ?? ""),
+              })
+            }
+          }
+          if (bridge.disposed || signal.aborted) return
+          // Normal iterator completion (host closed/restarted the stream) is
+          // retryable too, not a silent permanent death.
+          console.warn("[antigravity-acp] event subscription ended", { stream: label })
+          if (!(await backoffOrGiveUp(startedAt))) return
+        } catch (err: any) {
+          if (bridge.disposed || signal.aborted) return
+          console.warn("[antigravity-acp] event subscription error", {
+            stream: label,
+            error: String(err?.message ?? err ?? ""),
+          })
+          // Permanent bail on unsupported event types is form-only: form events
+          // can fall back to polling, whereas the session stream has no fallback
+          // and must never be disabled by an error merely mentioning "unknown".
+          if (label === "form" && !everDelivered && isUnsupportedEventTypeError(err)) {
+            console.warn("[antigravity-acp] event subscription disabled", {
+              stream: label,
+              reason: "unsupported event type",
+            })
+            return
+          }
+          if (!(await backoffOrGiveUp(startedAt))) return
+        }
+      }
+    })()
+  }
+
+  startStream("session", SESSION_EVENT_TYPES)
+  startStream("form", FORM_EVENT_TYPES)
 }

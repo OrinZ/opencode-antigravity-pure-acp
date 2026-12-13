@@ -6,7 +6,7 @@ import {
   DEFAULT_OUTPUT_LIMIT,
   type AcpDiscoveredModel,
 } from "./acp-client.ts"
-import { Bridge, sanitizeContextMessages } from "./bridge.ts"
+import { Bridge, sanitizeContextMessages, subscribeBridgeEvents } from "./bridge.ts"
 import { installOpenChamberProviderLogo } from "./openchamber-icon.ts"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], generation: string): any[] {
@@ -148,17 +148,7 @@ export default Plugin.define({
     if (stale) void bridge.refreshCatalog()
 
     const eventAbort = new AbortController()
-    void (async () => {
-      try {
-        for await (const evt of ctx.event.subscribe({
-          signal: eventAbort.signal,
-          types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
-        })) {
-          if (bridge.disposed) break
-          bridge.handleEvent(evt)
-        }
-      } catch {}
-    })()
+    subscribeBridgeEvents(ctx, bridge, eventAbort.signal)
 
     console.log("[antigravity-acp] plugin loaded", { models: bridge.catalog.length, directory: fallbackCwd })
 
