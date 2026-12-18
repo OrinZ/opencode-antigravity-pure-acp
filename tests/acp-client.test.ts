@@ -381,7 +381,9 @@ describe("AcpProcess stdio transport and wire drain", () => {
     '    buf = buf.slice(idx + 1);',
     '    if (!line) continue;',
     '    const msg = JSON.parse(line);',
-    '    if (msg.method === "session/prompt") {',
+    '    if (msg.method === "initialize") {',
+    '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, echoParams: msg.params } }) + "\\n");',
+    '    } else if (msg.method === "session/prompt") {',
     '      if (mode === "echo") {',
     '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", bytes: line.length } }) + "\\n");',
     '      } else {',
@@ -400,6 +402,70 @@ describe("AcpProcess stdio transport and wire drain", () => {
     '  }',
     '});',
   ].join("\n")
+
+  it("advertises clientCapabilities.elicitation.form during initialize", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-init-"))
+    const proc = new AcpProcess({
+      cwd: tmpDir,
+      binaryPath: process.execPath,
+      spawnArgs: ["-e", mockServerScript],
+    })
+    try {
+      const initResult = await proc.initialize()
+      assert.deepEqual(initResult.echoParams?.clientCapabilities, {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        elicitation: { form: {} },
+      })
+    } finally {
+      await proc.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores buffered stdout messages after dispose()", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-dispose-buf-"))
+    const twoLineScript = [
+      'let buf = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  let idx;',
+      '  while ((idx = buf.indexOf("\\n")) >= 0) {',
+      '    const line = buf.slice(0, idx).trim();',
+      '    buf = buf.slice(idx + 1);',
+      '    if (!line) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "session/prompt") {',
+      '      const req1 = JSON.stringify({ jsonrpc: "2.0", id: 101, method: "elicitation/create", params: { mode: "form", sessionId: "sess_1", requestedSchema: { type: "object", properties: { q1: { type: "string", title: "Q1" } } } } });',
+      '      const req2 = JSON.stringify({ jsonrpc: "2.0", id: 102, method: "elicitation/create", params: { mode: "form", sessionId: "sess_1", requestedSchema: { type: "object", properties: { q2: { type: "string", title: "Q2" } } } } });',
+      '      process.stdout.write(req1 + "\\n" + req2 + "\\n");',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n")
+    const proc = new AcpProcess({
+      cwd: tmpDir,
+      binaryPath: process.execPath,
+      spawnArgs: ["-e", twoLineScript],
+    })
+    try {
+      let serverRequests = 0
+      let disposePromise: Promise<void> | undefined
+      proc.onServerRequest = () => {
+        serverRequests++
+        disposePromise ??= proc.dispose()
+      }
+      const promptPromise = proc.prompt("sess_1", [{ type: "text", text: "go" }])
+      await assert.rejects(promptPromise, /disposed/i)
+      assert.ok(disposePromise)
+      await disposePromise
+      assert.equal(serverRequests, 1)
+    } finally {
+      await proc.dispose()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 
   it("handles stdin backpressure on payloads larger than 64 KB without failing", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-backpressure-"))

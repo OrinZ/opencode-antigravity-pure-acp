@@ -27,21 +27,34 @@ import {
   normalizeToolKind,
   type PermissionRule,
 } from "./permissions.ts"
+import {
+  buildElicitationContent,
+  formatOpenCodeQuestionResult,
+  isAskQuestionUpdate,
+  parseAskQuestions,
+  parseElicitationSchema,
+  toOpenCodeQuestionInput,
+  type NormalizedAskQuestion,
+  type OpenCodeFormField,
+} from "./questions.ts"
 
 const CATALOG_KEY = "antigravity-acp:model-catalog:v2"
 const COOLDOWN_KEY = "antigravity-acp:cooldown"
 const SESSION_PREFIX = "antigravity-acp:session:"
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS = 3_000
+const DEFAULT_ELICITATION_CANCEL_TIMEOUT_MS = 3_000
 export const SESSION_EVENT_TYPES = [
   "session.execution.interrupted",
   "session.execution.failed",
   "session.deleted",
 ] as const
 export const FORM_EVENT_TYPES = ["form.replied", "form.cancelled"] as const
+const MAX_BUFFERED_FALLBACK_TEXT_CHARS = 32_768
 const MAX_EMBEDDED_TEXT_BYTES = 256 * 1024
 const MAX_LOCAL_IMAGE_BYTES = 10 * 1024 * 1024
 const QUOTA_PATTERN = /RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED|API error \(attempt \d+\)/i
+export const DISMISSED_QUESTION_MESSAGE = "The user dismissed this question"
 
 export type PendingMediaRef = {
   id: string
@@ -85,6 +98,7 @@ export type BridgeAcpProcess = {
 
 export type BridgeOptions = {
   cancelDrainTimeoutMs?: number
+  elicitationCancelTimeoutMs?: number
   createProcess?: (cwd: string) => BridgeAcpProcess
   stageRootDir?: string
 }
@@ -102,6 +116,7 @@ type SessionState = {
   activeTurn?: TurnState
   turnEpoch: number
   setupTail: Promise<void>
+  storageTail: Promise<void>
   stagedDir?: string
   stagedSeq: number
   pendingMediaRefs?: PendingMediaRef[]
@@ -110,14 +125,62 @@ type SessionState = {
   lastSyncedUserId?: string
 }
 
+type ActiveToolEntry = {
+  name: string
+  isAsk?: boolean
+  lastOutput?: string
+  askQuestions?: NormalizedAskQuestion[]
+  questionPending?: boolean
+  elicitationState?: "handled" | "unavailable"
+  bufferedFallbackText?: string[]
+  bufferedFallbackChars?: number
+  pendingAnswerSummary?: string
+  pendingDismissReason?: string
+}
+
+/**
+ * OpenCode V2 `session.form` / `OpenCodeEvent` host RPC shapes, hand-mirrored
+ * from the bundled host and pinned by regression tests in tests/bridge.test.ts
+ * (the host half there is a mock, so these are pins, not host verification;
+ * only the agy wire half of the fixture is captured). `Plugin.Rpc` unwraps
+ * HTTP `{ data }` envelopes before returning to plugins, and `form.cancelled`
+ * events carry only `{ id, sessionID }`; recovering optional cancel reasons
+ * (`state.message`) via `session.form.get` polling lands in a later slice, so
+ * this slice settles dismissed forms with the default dismissed message.
+ */
+type OpenCodeFormInfo = {
+  id: string
+  sessionID: string
+  title: string
+  metadata?: Record<string, unknown>
+  fields: OpenCodeFormField[]
+}
+
+type FormWaitOutcome =
+  | { status: "answered"; answer: Record<string, unknown> }
+  | { status: "cancelled"; message?: string }
+  | { status: "aborted" }
+  | { status: "unavailable" }
+
+type QuestionPromptOutcome =
+  | { status: "answered"; answer: Record<string, unknown> }
+  | { status: "cancelled"; reason: string }
+  | { status: "denied"; reason: string }
+  | { status: "aborted" }
+  | { status: "unavailable" }
+
 type TurnState = {
   controller?: ReadableStreamDefaultController<any>
   seq: number
   openTextId?: string
   openReasoningId?: string
   contextUsed?: number
-  activeTools: Map<string, { name: string; lastOutput?: string }>
+  activeTools: Map<string, ActiveToolEntry>
+  settledToolIds: Set<string>
+  persistInitialSync?: () => Promise<void>
+  cleanupTimers: Set<NodeJS.Timeout>
   permissionCancels: Set<() => void>
+  formCancels: Set<() => void>
   finished: boolean
   abortedOnQuota: boolean
   abortController: AbortController
@@ -672,6 +735,56 @@ export function toolResultText(update: any, fallbackText?: string): any {
   return { status: String(update?.status ?? "completed") }
 }
 
+type ToolResultContext =
+  | { source: "update"; status: string; update: any }
+  | { source: "fallback" }
+  | { source: "finalize"; stopReason?: string }
+
+/**
+ * Ask-entry recognition: explicit isAsk flag set once `ask_question` has been
+ * named on `tool_call` or a follow-up `tool_call_update`. Used at every
+ * ask-recognition site so dismissal, buffering, and fallback settling agree
+ * without round-tripping through "acp_" string names.
+ */
+function isAskEntry(entry: ActiveToolEntry): boolean {
+  return Boolean(entry.isAsk)
+}
+
+/** Any elicitation outcome recorded: handled, unavailable, answered, or dismissed. */
+function hasQuestionOutcome(entry: ActiveToolEntry): boolean {
+  return Boolean(entry.elicitationState || entry.pendingAnswerSummary || entry.pendingDismissReason)
+}
+
+/** Handled/answered/dismissed: buffered fallback text must be suppressed. */
+function isHandledQuestion(entry: ActiveToolEntry): boolean {
+  return entry.elicitationState === "handled" || Boolean(entry.pendingAnswerSummary || entry.pendingDismissReason)
+}
+
+function resolveToolResult(entry: ActiveToolEntry, context: ToolResultContext): { result: any; isError: boolean } {
+  if (entry.pendingDismissReason) {
+    return { result: entry.pendingDismissReason, isError: true }
+  }
+  if (entry.pendingAnswerSummary) {
+    return { result: entry.pendingAnswerSummary, isError: false }
+  }
+  if (context.source === "fallback") {
+    return { result: "Waiting for user response.", isError: false }
+  }
+  if (context.source === "update") {
+    return {
+      result: toolResultText(context.update, entry.lastOutput),
+      isError: context.status !== "completed",
+    }
+  }
+  if (isAskEntry(entry) && context.stopReason === "cancelled") {
+    return { result: DISMISSED_QUESTION_MESSAGE, isError: true }
+  }
+  return {
+    result: { status: "unknown", message: "ACP did not report a final tool status." },
+    isError: true,
+  }
+}
+
 export function resolveModelTarget(
   model: AcpDiscoveredModel,
   variant?: string,
@@ -718,14 +831,20 @@ export class Bridge {
   onCatalogChanged: CatalogChange
   sessions = new Map<string, SessionState>()
   private readonly cancelDrainTimeoutMs: number
+  private readonly elicitationCancelTimeoutMs: number
   private readonly createProcess: (cwd: string) => BridgeAcpProcess
   private readonly stageRootDir: string
+  private pendingForms = new Map<string, { sessionID: string; resolve: (outcome: FormWaitOutcome) => void }>()
+  /** Latched only via onFormEventStreamDisabled(), which also sweeps waiters. */
+  private formEventStreamDisabled = false
 
   constructor(ctx: any, fallbackCwd: string, onCatalogChanged: CatalogChange, options: BridgeOptions = {}) {
     this.ctx = ctx
     this.fallbackCwd = fallbackCwd
     this.onCatalogChanged = onCatalogChanged
     this.cancelDrainTimeoutMs = options.cancelDrainTimeoutMs ?? DEFAULT_CANCEL_DRAIN_TIMEOUT_MS
+    this.elicitationCancelTimeoutMs =
+      options.elicitationCancelTimeoutMs ?? DEFAULT_ELICITATION_CANCEL_TIMEOUT_MS
     this.createProcess = options.createProcess ?? ((cwd) => new AcpProcess({ cwd }))
     this.stageRootDir = options.stageRootDir ?? path.join(os.tmpdir(), "opencode-antigravity-acp")
   }
@@ -790,6 +909,7 @@ export class Bridge {
         cwd: this.fallbackCwd,
         turnEpoch: 0,
         setupTail: Promise.resolve(),
+        storageTail: Promise.resolve(),
         stagedSeq: 0,
       }
       this.sessions.set(sessionID, s)
@@ -859,26 +979,44 @@ export class Bridge {
     }
   }
 
-  private async storeSession(
+  private enqueueSessionStorage(sessionID: string, work: () => Promise<void>): Promise<void> {
+    const s = this.sessions.get(sessionID)
+    if (!s) return work()
+    const next = s.storageTail.then(work, work)
+    // Keep the tail settled so one failing write never stalls later writes.
+    s.storageTail = next.catch(() => undefined)
+    return next
+  }
+
+  private storeSession(
     sessionID: string,
     acpSessionId: string,
     lastSyncedUserId?: string,
     seeded = true,
   ): Promise<void> {
-    if (!acpSessionId) return
-    try {
-      await this.ctx.storage.set(`${SESSION_PREFIX}${sessionID}`, {
-        sessionId: acpSessionId,
-        ...(lastSyncedUserId ? { lastSyncedUserId } : {}),
-        ...(!seeded ? { seeded: false } : {}),
-      })
-    } catch {}
+    if (!acpSessionId) return Promise.resolve()
+    return this.enqueueSessionStorage(sessionID, async () => {
+      try {
+        await this.ctx.storage.set(`${SESSION_PREFIX}${sessionID}`, {
+          sessionId: acpSessionId,
+          ...(lastSyncedUserId ? { lastSyncedUserId } : {}),
+          ...(!seeded ? { seeded: false } : {}),
+        })
+      } catch (err: any) {
+        console.warn("[antigravity-acp] failed to persist session state", {
+          sessionID,
+          error: String(err?.message ?? err ?? ""),
+        })
+      }
+    })
   }
 
-  private async clearStoredSessionId(sessionID: string): Promise<void> {
-    try {
-      await this.ctx.storage.remove(`${SESSION_PREFIX}${sessionID}`)
-    } catch {}
+  private clearStoredSessionId(sessionID: string): Promise<void> {
+    return this.enqueueSessionStorage(sessionID, async () => {
+      try {
+        await this.ctx.storage.remove(`${SESSION_PREFIX}${sessionID}`)
+      } catch {}
+    })
   }
 
   private async readCooldown(): Promise<number> {
@@ -1004,6 +1142,24 @@ export class Bridge {
         this.finalizeTurn(s, turn, { stopReason: "quota", usage: undefined }, text)
         return
       }
+      // Buffering keys off any open ask entry, not only a pending one: bullet
+      // text must be captured in every observed timing (incl. elicitation
+      // before status:pending). Tradeoff: genuine prose emitted in the same
+      // window is buffered and discarded on accept/dismissal rather than
+      // streamed; captures show no prose there.
+      const buffering = this.findOpenAskEntry(turn)
+      if (buffering) {
+        // Bounded like the history budgets elsewhere: a pending question on
+        // pre-elicitation agy must not buffer the whole turn in memory.
+        const entry = buffering[1]
+        const used = entry.bufferedFallbackChars ?? 0
+        if (used < MAX_BUFFERED_FALLBACK_TEXT_CHARS) {
+          const slice = text.slice(0, MAX_BUFFERED_FALLBACK_TEXT_CHARS - used)
+          ;(entry.bufferedFallbackText ??= []).push(slice)
+          entry.bufferedFallbackChars = used + slice.length
+        }
+        return
+      }
       if (turn.openReasoningId) {
         const id = turn.openReasoningId
         turn.openReasoningId = undefined
@@ -1020,15 +1176,29 @@ export class Bridge {
     if (kind === "tool_call" || kind === "tool_call_update") {
       const callId = String(update.toolCallId ?? "")
       if (!callId) return
+      if (turn.settledToolIds.has(callId)) return
       let entry = turn.activeTools.get(callId)
       if (!entry) {
-        if (kind !== "tool_call") return
-        const rawName = String(update.name ?? update.kind ?? "tool")
-        const name = `acp_${rawName}`
-        entry = { name }
+        // An ask_question first seen via tool_call_update must still register,
+        // otherwise a later elicitation dismissal cannot be attributed to it.
+        if (kind !== "tool_call" && !isAskQuestionUpdate(update)) return
+        const rawPayload = update.rawInput ?? update.args ?? {}
+        const askUpdate = isAskQuestionUpdate(update)
+        const askQuestions = askUpdate ? parseAskQuestions(rawPayload) : []
+        let name: string
+        let input: string
+        if (askUpdate) {
+          name = "question"
+          input = JSON.stringify(toOpenCodeQuestionInput(askQuestions))
+          entry = { name, isAsk: true, ...(askQuestions.length > 0 ? { askQuestions } : {}) }
+        } else {
+          const rawName = String(update.name ?? update.kind ?? "tool").trim() || "tool"
+          name = `acp_${rawName}`
+          input = JSON.stringify(rawPayload)
+          entry = { name }
+        }
         turn.activeTools.set(callId, entry)
         this.closeOpenBlocks(turn)
-        const input = JSON.stringify(update.rawInput ?? update.args ?? {})
         this.emit(turn, {
           type: "tool-input-start",
           id: callId,
@@ -1047,19 +1217,31 @@ export class Bridge {
           ...acpMeta(),
         })
       }
+      if (isAskQuestionUpdate(update)) {
+        entry.isAsk = true
+      }
+      if (!entry.askQuestions && isAskEntry(entry)) {
+        // Late-arriving payload: once `ask_question` has been named (either on
+        // an empty-payload `ask_question` `tool_call` followed by a nameless
+        // update supplying `rawInput.questions`, or on an unnamed `tool_call`
+        // later named as `ask_question`), upgrade askQuestions so elicitation
+        // fallback titles and pending behavior engage.
+        const lateQuestions = parseAskQuestions(update.rawInput ?? update.args ?? {})
+        if (lateQuestions.length > 0) {
+          entry.askQuestions = lateQuestions
+        }
+      }
       const chunkText = extractToolContentText(update)
       if (chunkText) entry.lastOutput = chunkText
       const status = String(update.status ?? "")
+      if (isAskEntry(entry) && status === "pending") {
+        entry.questionPending = true
+      }
       if (["completed", "failed", "error", "cancelled"].includes(status)) {
-        turn.activeTools.delete(callId)
-        this.emit(turn, {
-          type: "tool-result",
-          toolCallId: callId,
-          toolName: entry.name,
-          result: toolResultText(update, entry.lastOutput),
-          isError: status !== "completed",
-          ...acpMeta(),
-        })
+        if (status !== "cancelled" && !isHandledQuestion(entry)) {
+          this.flushEntryBufferedText(turn, entry)
+        }
+        this.settleToolCall(turn, callId, { source: "update", status, update })
       }
     }
   }
@@ -1083,6 +1265,239 @@ export class Bridge {
     }
   }
 
+  private clearTurnTimers(turn: TurnState): void {
+    for (const timer of [...turn.cleanupTimers]) {
+      clearTimeout(timer)
+    }
+    turn.cleanupTimers.clear()
+  }
+
+  private canUseOpenCodeForm(s: SessionState): boolean {
+    return Boolean(
+      s.sessionID &&
+        s.sessionID !== "__default__" &&
+        // A dead form event stream would hang the event-driven wait forever;
+        // fall back to bullet text instead of presenting an unanswerable form.
+        !this.formEventStreamDisabled &&
+        typeof this.ctx?.session?.form?.create === "function",
+    )
+  }
+
+  private cancelOpenCodeForm(sessionID: string, formID: string): void {
+    // Fire-and-forget, but guard the invocation itself: `Promise.resolve(expr)`
+    // evaluates `expr` first, so a synchronously-throwing host client would
+    // otherwise escape and strand the waiter / break the no-reply-after-abort rule.
+    try {
+      void Promise.resolve(
+        this.ctx?.session?.form?.cancel?.({ sessionID: sessionID as any, formID: formID as any }),
+      ).catch(() => undefined)
+    } catch {}
+  }
+
+  onFormEventStreamDisabled(): void {
+    this.formEventStreamDisabled = true
+    // Resolve outstanding waiters as unavailable so elicitation handlers take
+    // the -32601 bullet fallback instead of hanging on a dead event stream,
+    // and cancel the orphaned host forms so they do not stay presented.
+    for (const [formID, pending] of [...this.pendingForms.entries()]) {
+      this.pendingForms.delete(formID)
+      this.cancelOpenCodeForm(pending.sessionID, formID)
+      pending.resolve({ status: "unavailable" })
+    }
+  }
+
+  private cancelTurnWaits(turn: TurnState): void {
+    for (const cancel of [...turn.permissionCancels]) {
+      try {
+        cancel()
+      } catch {}
+    }
+    turn.permissionCancels.clear()
+    for (const cancel of [...turn.formCancels]) {
+      try {
+        cancel()
+      } catch {}
+    }
+    turn.formCancels.clear()
+  }
+
+  private findOpenAskEntry(turn: TurnState): [string, ActiveToolEntry] | undefined {
+    let latestPending: [string, ActiveToolEntry] | undefined
+    let latestAny: [string, ActiveToolEntry] | undefined
+    for (const pair of turn.activeTools.entries()) {
+      const [, entry] = pair
+      if (!isAskEntry(entry)) continue
+      if (hasQuestionOutcome(entry)) continue
+      latestAny = pair
+      if (entry.questionPending) {
+        latestPending = pair
+      }
+    }
+    return latestPending ?? latestAny
+  }
+
+  /**
+   * Resolve the ask entry owning an elicitation: by supplied toolCallId when
+   * registered (never overriding a genuine non-ask entry), else the open ask
+   * entry in form mode. Called at handler start and again at outcome time, so
+   * an entry registering during the permission/form awaits is still adopted.
+   */
+  private resolveElicitationAskEntry(
+    turn: TurnState,
+    mode: string,
+    rawCallId: string | undefined,
+  ): ActiveToolEntry | undefined {
+    const byId = rawCallId ? turn.activeTools.get(rawCallId) : undefined
+    if (byId) return isAskEntry(byId) ? byId : undefined
+    if (mode !== "form") return undefined
+    return this.findOpenAskEntry(turn)?.[1]
+  }
+
+  private flushEntryBufferedText(turn: TurnState, entry: ActiveToolEntry): void {
+    if (!entry.bufferedFallbackText?.length) return
+    const chunks = entry.bufferedFallbackText
+    entry.bufferedFallbackText = undefined
+    entry.bufferedFallbackChars = undefined
+    this.emitBufferedText(turn, chunks)
+  }
+
+  private async handleElicitationRequest(
+    s: SessionState,
+    turn: TurnState,
+    proc: BridgeAcpProcess,
+    msg: any,
+    agent: string,
+  ): Promise<void> {
+    if (turn.finished || turn.abortController.signal.aborted) {
+      // Still advance history sync: agy may have committed this prompt before
+      // the abort landed, and skipping persist would re-seed history next turn.
+      // The doStream finally only awaits an already-created promise, so fire
+      // it here too.
+      void turn.persistInitialSync?.()
+      // Deliberately omit a JSON-RPC reply when aborted: agy acp treats
+      // action:"cancel"/action:"decline" as "User Skipped" and resumes generation,
+      // while session/cancel (+ elicitationCancelTimeoutMs / drainTurnAndProcess)
+      // terminates the active step cleanly.
+      return
+    }
+
+    const mode = typeof msg?.params?.mode === "string" ? msg.params.mode : "form"
+    const rawCallId =
+      typeof msg?.params?.toolCallId === "string" && msg.params.toolCallId.trim()
+        ? msg.params.toolCallId.trim()
+        : undefined
+    // An ask_question entry whose payload parsed to zero questions still owns
+    // this elicitation: dismissal must take the session/cancel path, not the
+    // generic cancel/decline reply reserved for non-ask elicitations.
+    let askEntry = this.resolveElicitationAskEntry(turn, mode, rawCallId)
+
+    // Advance+persist history sync on every delivered elicitation/create —
+    // including the unsupported-mode and empty-schema replies below — so an
+    // immediately-superseded turn cannot re-seed <prior_conversation> into an
+    // ACP session agy already committed (the invariant in AGENTS.md). Fired
+    // without awaiting: slow/failing writes never block form presentation;
+    // doStream awaits the in-flight promise before finishing the turn.
+    void turn.persistInitialSync?.()
+
+    const replyUnavailable = (message: string) => {
+      if (askEntry) {
+        askEntry.elicitationState = "unavailable"
+        this.flushEntryBufferedText(turn, askEntry)
+      }
+      proc.replyError(msg.id, -32601, message)
+    }
+
+    if (mode !== "form") {
+      replyUnavailable(`Unsupported elicitation mode: ${mode}`)
+      return
+    }
+
+    const parsed = parseElicitationSchema(msg?.params?.requestedSchema, askEntry?.askQuestions)
+    if (parsed.fields.length === 0) {
+      replyUnavailable("Invalid or empty elicitation schema")
+      return
+    }
+
+    const cancelAcpForDismissal = (reason: string) => {
+      if (askEntry) {
+        askEntry.pendingDismissReason = reason
+        askEntry.elicitationState = "handled"
+        askEntry.bufferedFallbackText = undefined
+      }
+      // Cancel the turn rather than replying action:"cancel", because agy acp
+      // treats elicitation cancel/decline as "User Skipped" and continues the turn.
+      if (s.acpSessionId && !proc.isClosed) {
+        proc.notify("session/cancel", { sessionId: s.acpSessionId })
+        const timer = setTimeout(() => {
+          turn.cleanupTimers.delete(timer)
+          if (!turn.finished && !turn.abortController.signal.aborted) {
+            console.warn(
+              "[antigravity-acp] timed out waiting for agy to cancel after elicitation dismissal; aborting turn",
+              { sessionID: s.sessionID },
+            )
+            turn.abortController.abort()
+          }
+        }, this.elicitationCancelTimeoutMs)
+        // Intentionally kept ref'd: this active turn-abort timeout must keep the
+        // wait alive if agy ignores session/cancel (cleared by clearTurnTimers).
+        turn.cleanupTimers.add(timer)
+      }
+    }
+
+    // Generic (non-ask) elicitations carry their context in params.message;
+    // surface it as the form title. Ask_question messages ("The agent has N
+    // questions.") are boilerplate and keep the default title.
+    const formTitle =
+      !askEntry && typeof msg?.params?.message === "string" && msg.params.message.trim()
+        ? msg.params.message.trim()
+        : undefined
+    const outcome = await this.runQuestionFormFlow(s, turn, agent, parsed.fields, formTitle)
+    if (outcome.status === "aborted" || turn.finished || turn.abortController.signal.aborted) {
+      // Deliberate silence on abort; see guard above.
+      return
+    }
+    if (!askEntry) {
+      // The entry may have registered while the permission/form awaits above
+      // ran (elicitation arrived before its tool_call). Re-resolve through the
+      // shared resolver so a late registration still takes the session/cancel
+      // dismissal path; the closures above read this reassigned binding.
+      // Accepted limitation: parsed fields/title were snapshotted from the
+      // entry resolved at handler entry, so a late-adopted entry's fallback
+      // headers are not repaired into the already-presented form. That
+      // ordering is contrary to the captured wire order and display-only;
+      // attribution and summary attachment are what adoption repairs.
+      askEntry = this.resolveElicitationAskEntry(turn, mode, rawCallId)
+    }
+    if (outcome.status === "unavailable") {
+      replyUnavailable("Interactive form is unavailable")
+      return
+    }
+    if (outcome.status === "denied") {
+      if (askEntry) {
+        cancelAcpForDismissal(outcome.reason)
+      } else {
+        proc.replyResult(msg.id, { action: "decline" })
+      }
+      return
+    }
+    if (outcome.status === "cancelled") {
+      if (askEntry) {
+        cancelAcpForDismissal(outcome.reason)
+      } else {
+        proc.replyResult(msg.id, { action: "cancel" })
+      }
+      return
+    }
+
+    const { content, answers } = buildElicitationContent(parsed, outcome.answer)
+    if (askEntry) {
+      askEntry.pendingAnswerSummary = formatOpenCodeQuestionResult(parsed.questions, answers)
+      askEntry.elicitationState = "handled"
+      askEntry.bufferedFallbackText = undefined
+    }
+    proc.replyResult(msg.id, { action: "accept", content })
+  }
+
   private async handleServerRequest(
     s: SessionState,
     turn: TurnState,
@@ -1090,6 +1505,10 @@ export class Bridge {
     msg: any,
     agent: string,
   ): Promise<void> {
+    if (msg?.method === "elicitation/create") {
+      await this.handleElicitationRequest(s, turn, proc, msg, agent)
+      return
+    }
     if (msg?.method !== "session/request_permission") {
       proc.replyError(msg?.id, -32601, `Method not found: ${String(msg?.method ?? "unknown")}`)
       return
@@ -1152,14 +1571,7 @@ export class Bridge {
       return
     }
 
-    let cancelResolve: ((value: any) => void) | undefined
-    const cancelled = new Promise<any>((resolve) => {
-      cancelResolve = resolve
-    })
-    const cancelFn = () => cancelResolve?.(cancelOutcome())
-    turn.permissionCancels.add(cancelFn)
-
-    const decision = (async () => {
+    const outcome = await this.racePermissionCancel(turn, cancelOutcome(), async () => {
       try {
         for (const req of plan.requests) {
           if (turn.finished) return cancelOutcome()
@@ -1193,14 +1605,8 @@ export class Bridge {
         }
         return deny ? selectOutcome(deny) : cancelOutcome()
       }
-    })()
-
-    try {
-      const outcome = await Promise.race([decision, cancelled])
-      proc.replyResult(msg.id, outcome)
-    } finally {
-      turn.permissionCancels.delete(cancelFn)
-    }
+    })
+    proc.replyResult(msg.id, outcome)
   }
 
   private async applyModelTarget(
@@ -1258,18 +1664,267 @@ export class Bridge {
     }
   }
 
+  private emitBufferedText(turn: TurnState, chunks: readonly string[]): void {
+    if (turn.finished || chunks.length === 0) return
+    const text = chunks.join("")
+    if (!text) return
+    if (turn.openReasoningId) {
+      const id = turn.openReasoningId
+      turn.openReasoningId = undefined
+      this.emit(turn, { type: "reasoning-end", id, ...acpMeta() })
+    }
+    if (!turn.openTextId) {
+      turn.openTextId = `t_${++turn.seq}`
+      this.emit(turn, { type: "text-start", id: turn.openTextId, ...acpMeta() })
+    }
+    this.emit(turn, { type: "text-delta", id: turn.openTextId, delta: text })
+    const id = turn.openTextId
+    turn.openTextId = undefined
+    this.emit(turn, { type: "text-end", id, ...acpMeta() })
+  }
+
+  private settleToolCall(turn: TurnState, callId: string, context: ToolResultContext): ActiveToolEntry | undefined {
+    const entry = turn.activeTools.get(callId)
+    if (!entry) return undefined
+    turn.activeTools.delete(callId)
+    turn.settledToolIds.add(callId)
+    const { result, isError } = resolveToolResult(entry, context)
+    // tool-result must never land inside an open text/reasoning block (e.g.
+    // bullet text streamed directly after a -32601 reply).
+    this.closeOpenBlocks(turn)
+    this.emit(turn, {
+      type: "tool-result",
+      toolCallId: callId,
+      // Always match the toolName emitted at tool-input-start / tool-call
+      // ("question" for every ask_question entry known at creation, or the
+      // originally emitted entry.name if identified as ask only later).
+      toolName: entry.name,
+      result,
+      isError,
+      ...acpMeta(),
+    })
+    return entry
+  }
+
+  private settleQuestionAsTextFallback(turn: TurnState, callId: string, entry: ActiveToolEntry): void {
+    this.flushEntryBufferedText(turn, entry)
+    this.settleToolCall(turn, callId, { source: "fallback" })
+  }
+
+  private racePermissionCancel<T>(
+    turn: TurnState,
+    cancelledValue: T,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    let cancelResolve: ((value: T) => void) | undefined
+    const cancelled = new Promise<T>((resolve) => {
+      cancelResolve = resolve
+    })
+    const cancelFn = () => cancelResolve?.(cancelledValue)
+    turn.permissionCancels.add(cancelFn)
+    const raced = Promise.race([work(), cancelled])
+    void raced.then(
+      () => turn.permissionCancels.delete(cancelFn),
+      () => turn.permissionCancels.delete(cancelFn),
+    )
+    return raced
+  }
+
+  private async assertQuestionPermission(
+    s: SessionState,
+    turn: TurnState,
+    agent: string,
+  ): Promise<"allowed" | "denied" | "unavailable" | "aborted"> {
+    // Deliberate fail-open when the host has no permission.assert at all
+    // (older hosts / embedders): questions remain gated by form availability
+    // and session validity. The invalid-sessionID check is ordered first so
+    // it fails closed even without assert (defense-in-depth; the upstream
+    // canUseOpenCodeForm gate is the operative one today).
+    if (!s.sessionID || s.sessionID === "__default__") return "denied"
+    if (typeof this.ctx?.permission?.assert !== "function") return "allowed"
+    if (turn.finished || turn.abortController.signal.aborted) return "aborted"
+
+    return this.racePermissionCancel<"allowed" | "denied" | "unavailable" | "aborted">(
+      turn,
+      "aborted",
+      async () => {
+        try {
+          await this.ctx.permission.assert({
+            sessionID: s.sessionID as any,
+            agent: agent as any,
+            action: "question",
+            resources: ["*"],
+            metadata: { tool: "question", kind: "question" },
+          })
+          return turn.finished || turn.abortController.signal.aborted ? "aborted" : "allowed"
+        } catch (err: any) {
+          if (turn.finished || turn.abortController.signal.aborted) {
+            return "aborted"
+          }
+          if (!isExpectedPermissionDenial(err)) {
+            // Unexpected assert failure is not a user denial: degrade to the
+            // bullet fallback instead of cancelling the turn. (A missing
+            // assert fails open above; a broken one must not be harsher.)
+            console.error("[antigravity-acp] question permission.assert error", {
+              sessionID: s.sessionID,
+              agent,
+              error: String(err?.message ?? err ?? ""),
+              err,
+            })
+            return "unavailable"
+          }
+          return "denied"
+        }
+      },
+    )
+  }
+
+  private async runQuestionFormFlow(
+    s: SessionState,
+    turn: TurnState,
+    agent: string,
+    fields: readonly OpenCodeFormField[],
+    title?: string,
+  ): Promise<QuestionPromptOutcome> {
+    if (turn.finished || turn.abortController.signal.aborted) {
+      return { status: "aborted" }
+    }
+    if (!this.canUseOpenCodeForm(s)) {
+      return { status: "unavailable" }
+    }
+    // Deliberate simplification: every form elicitation (incl. generic
+    // non-ask ones) gates as action "question" / tool:"question". The
+    // observed producer only sends ask_question; a distinct generic gate
+    // is deferred until a real generic producer appears.
+    const permStatus = await this.assertQuestionPermission(s, turn, agent)
+    if (permStatus === "aborted" || turn.finished || turn.abortController.signal.aborted) {
+      return { status: "aborted" }
+    }
+    if (permStatus === "unavailable") {
+      return { status: "unavailable" }
+    }
+    if (permStatus === "denied") {
+      return { status: "denied", reason: "Permission denied: question" }
+    }
+    const formOutcome = await this.awaitOpenCodeForm(s, turn, fields, title)
+    if (formOutcome.status === "aborted" || turn.finished || turn.abortController.signal.aborted) {
+      return { status: "aborted" }
+    }
+    if (formOutcome.status === "unavailable") {
+      return { status: "unavailable" }
+    }
+    if (formOutcome.status === "cancelled") {
+      return { status: "cancelled", reason: formOutcome.message || DISMISSED_QUESTION_MESSAGE }
+    }
+    return { status: "answered", answer: formOutcome.answer }
+  }
+
+  private async awaitOpenCodeForm(
+    s: SessionState,
+    turn: TurnState,
+    fields: readonly OpenCodeFormField[],
+    title = "Questions",
+  ): Promise<FormWaitOutcome> {
+    if (turn.finished || turn.abortController.signal.aborted) {
+      return { status: "aborted" }
+    }
+    if (fields.length === 0 || !this.canUseOpenCodeForm(s)) {
+      return { status: "unavailable" }
+    }
+
+    // Partial on purpose: the host result shape is hand-mirrored, and the
+    // code below extracts defensively instead of trusting required fields.
+    let created: Partial<OpenCodeFormInfo> | undefined
+    try {
+      created = await this.ctx.session.form.create({
+        sessionID: s.sessionID as any,
+        title,
+        metadata: { kind: "question" },
+        fields,
+      })
+    } catch (err: any) {
+      if (turn.finished || turn.abortController.signal.aborted) {
+        return { status: "aborted" }
+      }
+      console.warn("[antigravity-acp] session.form.create failed; falling back to text", {
+        sessionID: s.sessionID,
+        error: String(err?.message ?? err ?? ""),
+      })
+      return { status: "unavailable" }
+    }
+
+    const rawCreatedId = created?.id ?? (created as any)?.formID
+    const formID = typeof rawCreatedId === "string" ? rawCreatedId.trim() : ""
+    // String/number ids only, for best-effort cancellation when unusable as
+    // a waiter key; other shapes (e.g. object ids) are not cancellable.
+    const cancelId =
+      formID || (typeof rawCreatedId === "number" && Number.isFinite(rawCreatedId) ? String(rawCreatedId) : "")
+    if (turn.finished || turn.abortController.signal.aborted) {
+      if (cancelId) this.cancelOpenCodeForm(s.sessionID, cancelId)
+      return { status: "aborted" }
+    }
+    if (!formID) {
+      // Create succeeded host-side but returned no usable id: the form is
+      // presumably presented yet unwaitable. Log the drift and best-effort
+      // cancel via any id-like field instead of orphaning it silently.
+      console.warn("[antigravity-acp] session.form.create returned no usable form id; falling back to text", {
+        sessionID: s.sessionID,
+      })
+      if (cancelId) this.cancelOpenCodeForm(s.sessionID, cancelId)
+      return { status: "unavailable" }
+    }
+    if (!this.canUseOpenCodeForm(s)) {
+      // Stream died while create was in flight: this waiter would never be
+      // swept (not yet registered) and no event can arrive. Cancel the
+      // just-created form and degrade to the bullet fallback.
+      this.cancelOpenCodeForm(s.sessionID, formID)
+      return { status: "unavailable" }
+    }
+
+    // Event-driven wait only in this slice: `handleEvent` resolves this waiter
+    // on `form.replied` / `form.cancelled`. All `session.form.get` recovery
+    // (periodic polling, hydration, pre-registration replies) lands in a later
+    // slice; the accepted interim risk is documented in the ADR.
+    let settled = false
+    let resolveOutcome!: (outcome: FormWaitOutcome) => void
+    const outcomePromise = new Promise<FormWaitOutcome>((res) => {
+      resolveOutcome = (outcome) => {
+        if (settled) return
+        settled = true
+        res(outcome)
+      }
+    })
+
+    this.pendingForms.set(formID, { sessionID: s.sessionID, resolve: resolveOutcome })
+    const cancelFn = () => {
+      if (settled) return
+      // Resolve first so a throwing form.cancel can never strand the waiter.
+      resolveOutcome({ status: "aborted" })
+      this.cancelOpenCodeForm(s.sessionID, formID)
+    }
+    turn.formCancels.add(cancelFn)
+
+    try {
+      return await outcomePromise
+    } finally {
+      this.pendingForms.delete(formID)
+      turn.formCancels.delete(cancelFn)
+    }
+  }
+
   private finalizeTurn(s: SessionState, turn: TurnState, result: any, notice?: string): void {
     if (turn.finished) return
     this.closeOpenBlocks(turn)
-    for (const [callId, entry] of [...turn.activeTools]) {
-      this.emit(turn, {
-        type: "tool-result",
-        toolCallId: callId,
-        toolName: entry.name,
-        result: { status: "unknown", message: "ACP did not report a final tool status." },
-        isError: true,
-        ...acpMeta(),
-      })
+    this.clearTurnTimers(turn)
+    if (result?.stopReason !== "cancelled") {
+      for (const entry of turn.activeTools.values()) {
+        if (!isHandledQuestion(entry)) {
+          this.flushEntryBufferedText(turn, entry)
+        }
+      }
+    }
+    for (const callId of [...turn.activeTools.keys()]) {
+      this.settleToolCall(turn, callId, { source: "finalize", stopReason: result?.stopReason })
     }
     turn.activeTools.clear()
     if (notice) {
@@ -1292,10 +1947,7 @@ export class Bridge {
       ...acpMeta(),
     })
     turn.finished = true
-    for (const cancel of [...turn.permissionCancels]) {
-      try { cancel() } catch {}
-    }
-    turn.permissionCancels.clear()
+    this.cancelTurnWaits(turn)
     if (s.activeTurn === turn) s.activeTurn = undefined
     try {
       turn.controller?.close()
@@ -1342,10 +1994,7 @@ export class Bridge {
     const prev = s.activeTurn
     if (!prev) return undefined
     prev.abortController.abort()
-    for (const cancel of [...prev.permissionCancels]) {
-      try { cancel() } catch {}
-    }
-    prev.permissionCancels.clear()
+    this.cancelTurnWaits(prev)
     if (s.acpSessionId && s.proc && !s.proc.isClosed) {
       s.proc.notify("session/cancel", { sessionId: s.acpSessionId })
     }
@@ -1375,18 +2024,7 @@ export class Bridge {
     const timeoutMs = this.cancelDrainTimeoutMs
     const deadline = Date.now() + timeoutMs
     if (prevTurn) {
-      let timer: NodeJS.Timeout | undefined
-      try {
-        await Promise.race([
-          prevTurn.done,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, timeoutMs)
-            timer.unref?.()
-          }),
-        ])
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
+      await raceWithTimeout(prevTurn.done, timeoutMs)
     }
     const remainingMs = Math.max(1, deadline - Date.now())
     if (s.proc && !s.proc.isClosed) {
@@ -1400,9 +2038,13 @@ export class Bridge {
         s.lastModelId = undefined
         s.lastVariant = undefined
         s.lastModeId = undefined
+        stuck.onUpdate = undefined
+        stuck.onServerRequest = undefined
+        stuck.onAbortRequest = undefined
         void stuck.dispose().catch(() => undefined)
       }
     }
+    await raceWithTimeout(s.storageTail, Math.max(1, deadline - Date.now()))
   }
 
   async doStream(modelID: string, options: any): Promise<any> {
@@ -1551,7 +2193,10 @@ export class Bridge {
       const turn: TurnState = {
         seq: 0,
         activeTools: new Map(),
+        settledToolIds: new Set(),
+        cleanupTimers: new Set(),
         permissionCancels: new Set(),
+        formCancels: new Set(),
         finished: false,
         abortedOnQuota: false,
         abortController,
@@ -1578,16 +2223,18 @@ export class Bridge {
       activeProc.onServerRequest = (msg) => {
         void this.handleServerRequest(s, turn, activeProc, msg, agent).catch((err) => {
           console.error("[antigravity-acp] server request handler failed", err)
-          if (msg?.id !== undefined) {
-            activeProc.replyError(msg.id, -32603, "Internal permission handler error")
+          // Never reply once finished/aborted: elicitation handlers stay silent
+          // there by design, and a catch-all -32603 would break that invariant.
+          // (No replied-ID tracking: handler paths return immediately after
+          // replying and the transport write swallows sync throws, so a
+          // post-reply throw cannot currently reach here.)
+          if (msg?.id !== undefined && !turn.finished && !turn.abortController.signal.aborted) {
+            activeProc.replyError(msg.id, -32603, "Internal server request handler error")
           }
         })
       }
       activeProc.onAbortRequest = () => {
-        for (const cancel of [...turn.permissionCancels]) {
-          try { cancel() } catch {}
-        }
-        turn.permissionCancels.clear()
+        this.cancelTurnWaits(turn)
       }
 
       const stream = new ReadableStream<any>({
@@ -1603,6 +2250,8 @@ export class Bridge {
           }
         },
       })
+
+      let persistInitialSyncPromise: Promise<void> | undefined
 
       void (async () => {
         try {
@@ -1629,8 +2278,9 @@ export class Bridge {
             maxHistoryChars,
           })
           const nextSyncedUserId = latestUserTurnId(idSourceMessages)
-          const result = await activeProc.prompt(acpSessionId, blocks, turn.abortController.signal)
-          if (!turn.abortedOnQuota && s.acpSessionId === acpSessionId) {
+          const persistInitialSync = (): Promise<void> => {
+            if (persistInitialSyncPromise) return persistInitialSyncPromise
+            if (turn.abortedOnQuota || s.acpSessionId !== acpSessionId || s.proc !== activeProc) return Promise.resolve()
             let shouldPersist = false
             if (includeHistory && s.needsHistorySeed) {
               s.needsHistorySeed = false
@@ -1640,11 +2290,50 @@ export class Bridge {
               s.lastSyncedUserId = nextSyncedUserId
               shouldPersist = true
             }
-            if (shouldPersist) {
-              await this.storeSession(sessionID, acpSessionId, s.lastSyncedUserId, !s.needsHistorySeed)
+            if (!shouldPersist) {
+              persistInitialSyncPromise = Promise.resolve()
+              return persistInitialSyncPromise
+            }
+            const syncedUserId = s.lastSyncedUserId
+            const seeded = !s.needsHistorySeed
+            // The cached promise latches for the turn: in-memory state above
+            // already advanced, so a failed write is not retried within the
+            // turn — it self-heals on a later turn via a changed
+            // lastSyncedUserId (a reload in between reseeds history once).
+            // The catch is defensive: storeSession never rejects today (it
+            // logs internally), but this promise is also fired-and-forgotten
+            // from the elicitation path, where a future rejection would be
+            // unhandled; the doStream finally await below also swallows.
+            persistInitialSyncPromise = this.storeSession(sessionID, acpSessionId, syncedUserId, seeded).catch(
+              () => undefined,
+            )
+            return persistInitialSyncPromise
+          }
+          turn.persistInitialSync = persistInitialSync
+
+          const stepResult = await activeProc.prompt(acpSessionId, blocks, turn.abortController.signal)
+
+          await persistInitialSync()
+
+          if (
+            !turn.finished &&
+            !turn.abortedOnQuota &&
+            !turn.abortController.signal.aborted &&
+            (!stepResult?.stopReason || stepResult.stopReason === "end_turn")
+          ) {
+            // Elicitation unavailable: fall back to the buffered bullet text.
+            // An ask_question still open at prompt end with no outcome (never
+            // pending, or pending without an elicitation — pre-elicitation
+            // agy) gets the same text fallback — no proactive form, no re-prompt.
+            for (const [id, entry] of [...turn.activeTools.entries()]) {
+              if (!isAskEntry(entry)) continue
+              if (entry.elicitationState === "unavailable" || !hasQuestionOutcome(entry)) {
+                this.settleQuestionAsTextFallback(turn, id, entry)
+              }
             }
           }
-          this.finalizeTurn(s, turn, result)
+
+          this.finalizeTurn(s, turn, stepResult)
         } catch (err: any) {
           if (isAbortError(err)) {
             this.finalizeTurn(s, turn, { stopReason: "cancelled" })
@@ -1656,9 +2345,15 @@ export class Bridge {
           this.emit(turn, { type: "error", error: err })
           this.finalizeTurn(s, turn, { stopReason: "error" })
         } finally {
+          this.clearTurnTimers(turn)
           if (options?.abortSignal) {
             options.abortSignal.removeEventListener("abort", onOuterAbort)
           }
+          // Swallow defensively and always resolve done: a rejecting persist
+          // promise must never skip resolveDone() and strand done-awaiters.
+          try {
+            if (persistInitialSyncPromise) await persistInitialSyncPromise
+          } catch {}
           turn.resolveDone()
         }
       })()
@@ -1671,6 +2366,45 @@ export class Bridge {
 
   handleEvent(evt: any): void {
     if (this.disposed) return
+    if (evt?.type === "form.replied" || evt?.type === "form.cancelled") {
+      const data = evt?.data
+      const formID = typeof data?.id === "string" ? data.id.trim() : ""
+      const evtSessionID = typeof data?.sessionID === "string" ? data.sessionID : ""
+      const pending = formID ? this.pendingForms.get(formID) : undefined
+      if (pending && (!evtSessionID || pending.sessionID === evtSessionID)) {
+        this.pendingForms.delete(formID)
+        if (evt.type === "form.replied") {
+          const answer = data?.answer
+          if (answer && typeof answer === "object" && !Array.isArray(answer)) {
+            pending.resolve({ status: "answered", answer })
+          } else {
+            // Missing/non-object answer is shape drift, not a submission:
+            // fall back to unavailable (bullet text) and log it. (An empty
+            // object is a legitimate all-questions-skipped answer and still
+            // accepts with empty content.)
+            console.warn("[antigravity-acp] form.replied without a valid answer object; falling back to text", {
+              formID,
+            })
+            pending.resolve({ status: "unavailable" })
+          }
+        } else {
+          pending.resolve({ status: "cancelled" })
+        }
+      } else if (pending) {
+        // Session mismatch: formIDs are host-unique, so this is shape drift or
+        // a cross-session collision. Resolve unavailable (bullet fallback)
+        // instead of retaining the waiter and hanging the turn.
+        this.pendingForms.delete(formID)
+        this.cancelOpenCodeForm(pending.sessionID, formID)
+        console.warn("[antigravity-acp] form event sessionID mismatch; falling back to text", {
+          formID,
+          expectedSessionID: pending.sessionID,
+          eventSessionID: evtSessionID,
+        })
+        pending.resolve({ status: "unavailable" })
+      }
+      return
+    }
     const sessionID = String(evt?.data?.sessionID ?? evt?.sessionID ?? "")
     if (!sessionID || !this.sessions.has(sessionID)) return
     const s = this.sessions.get(sessionID)
@@ -1687,13 +2421,7 @@ export class Bridge {
   async disposeSession(s: SessionState): Promise<void> {
     const prevTurn = this.cancelActiveTurn(s)
     if (prevTurn) {
-      await Promise.race([
-        prevTurn.done,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 250)
-          t.unref?.()
-        }),
-      ])
+      await raceWithTimeout(prevTurn.done, 250)
     }
     const proc = s.proc
     const sessionId = s.acpSessionId
@@ -1707,11 +2435,15 @@ export class Bridge {
     s.lastSyncedUserId = undefined
     s.needsHistorySeed = false
     if (proc) {
+      proc.onUpdate = undefined
+      proc.onServerRequest = undefined
+      proc.onAbortRequest = undefined
       try {
         if (sessionId) await proc.closeSession(sessionId)
       } catch {}
       await proc.dispose().catch(() => undefined)
     }
+    await raceWithTimeout(s.storageTail, 250)
     if (stagedDir) {
       try {
         fs.rmSync(stagedDir, { recursive: true, force: true })
@@ -1724,6 +2456,22 @@ export class Bridge {
     this.disposed = true
     for (const s of [...this.sessions.values()]) await this.disposeSession(s)
   }
+}
+
+function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  return Promise.race([
+    promise.then(
+      () => undefined,
+      () => undefined,
+    ),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs)
+      timer.unref?.()
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
 }
 
 function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -1782,11 +2530,14 @@ function isUnsupportedEventTypeError(err: unknown): boolean {
  */
 export function subscribeBridgeEvents(
   ctx: any,
-  bridge: Pick<Bridge, "disposed" | "handleEvent">,
+  bridge: Pick<Bridge, "disposed" | "handleEvent"> & { onFormEventStreamDisabled?: () => void },
   signal: AbortSignal,
   options?: { retryBaseMs?: number; maxRetries?: number; minHealthyMs?: number },
 ): void {
   if (typeof ctx?.event?.subscribe !== "function") {
+    // No event stream at all: latch forms off so questions take the bullet
+    // fallback instead of presenting forms whose events can never arrive.
+    bridge.onFormEventStreamDisabled?.()
     console.warn("[antigravity-acp] event subscription unavailable", {
       reason: "ctx.event.subscribe is not a function",
     })
@@ -1804,6 +2555,7 @@ export function subscribeBridgeEvents(
       const backoffOrGiveUp = async (startedAt: number): Promise<boolean> => {
         if (Date.now() - startedAt >= minHealthyMs) retries = 0
         if (retries >= maxRetries) {
+          if (label === "form") bridge.onFormEventStreamDisabled?.()
           console.warn("[antigravity-acp] event subscription gave up", { stream: label, retries })
           return false
         }
@@ -1844,10 +2596,16 @@ export function subscribeBridgeEvents(
             stream: label,
             error: String(err?.message ?? err ?? ""),
           })
-          // Permanent bail on unsupported event types is form-only: form events
-          // can fall back to polling, whereas the session stream has no fallback
-          // and must never be disabled by an error merely mentioning "unknown".
+          // Permanent bail on unsupported event types is form-only: the session
+          // stream has no fallback and must never be disabled by an error
+          // merely mentioning "unknown". A bailed form stream degrades forms
+          // to the bullet fallback (polling recovery lands in a later slice).
+          // The permanence is intended: the classifier is deliberately narrow
+          // (pre-delivery only), and a false positive costs interactive forms
+          // until reload rather than risking a restart/warn loop against a
+          // host that may simply not support form events.
           if (label === "form" && !everDelivered && isUnsupportedEventTypeError(err)) {
+            bridge.onFormEventStreamDisabled?.()
             console.warn("[antigravity-acp] event subscription disabled", {
               stream: label,
               reason: "unsupported event type",

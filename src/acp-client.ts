@@ -209,6 +209,7 @@ export class AcpProcess {
   }
 
   private handleLine(line: string): void {
+    if (this.closed) return
     let msg: any
     try {
       msg = JSON.parse(line)
@@ -391,7 +392,11 @@ export class AcpProcess {
       "initialize",
       {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          elicitation: { form: {} },
+        },
         clientInfo: { name: "opencode-antigravity-pure-acp", version: "0.1.0" },
       },
       15_000,
